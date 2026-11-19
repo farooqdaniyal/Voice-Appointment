@@ -424,3 +424,139 @@ def test_call_logs_transcript_masks_phone_and_email(temp_db):
         # Masked PII must be present
         assert "s***@example.com" in transcript
         assert "0300-XXXXXXX" in transcript
+
+
+# ==============================================================================
+# 9. Pre-tool content NOT leaked into final reply (Bug fix #1)
+# ==============================================================================
+def test_tool_call_text_not_duplicated_in_final_reply(temp_db):
+    """
+    When turn 1 returns BOTH content text AND tool_calls, that content must NOT
+    appear in the final reply. Only the content from the last assistant turn
+    (which has no tool_calls) should be returned.
+    """
+    # Turn 1: model emits pre-tool thinking text + a check_available_slots call
+    # Turn 2: model returns the final human-facing reply (no tool_calls)
+    turn1_tool = FakeToolCall(
+        "call_slots_01",
+        "check_available_slots",
+        json.dumps({"date": "2026-12-15"}),
+    )
+    responses = [
+        FakeCompletionResponse(
+            content="Checking slots for you...",   # <-- this must NOT leak
+            tool_calls=[turn1_tool],
+        ),
+        FakeCompletionResponse(
+            content="Here are the available slots for 15 December 2026.",
+        ),
+    ]
+
+    client = FakeGroqClient(responses)
+    agent = Agent(client=client)
+
+    result = agent.handle_message(
+        session_id="session-no-dup-01",
+        user_text="What slots are free on 15 December?",
+    )
+
+    # Only the final reply should be in result["reply"]
+    assert result["reply"] == "Here are the available slots for 15 December 2026."
+    # The pre-tool draft text must NOT appear anywhere in the reply
+    assert "Checking slots for you" not in result["reply"]
+
+
+# ==============================================================================
+# 10. Tool layer validates book_appointment even when check_available_slots
+#     is skipped by the model  (Bug fix verification)
+# ==============================================================================
+def test_booking_validates_at_tool_layer_even_if_check_slots_skipped(temp_db):
+    """
+    If the model skips check_available_slots and calls book_appointment directly:
+    - A valid, open slot succeeds and creates a DB row.
+    - A second attempt on the SAME slot is rejected cleanly by the tool layer
+      (IntegrityError caught inside book_appointment) without crashing the agent.
+    - An invalid slot (bad date) is also rejected cleanly.
+    """
+    good_args = {
+        "customer_name": "Zara Khan",
+        "customer_phone": "03331234567",
+        "customer_email": "zara@example.com",
+        "service_type": "Full-Stack Web Dev",
+        "date": "2026-12-20",
+        "time_slot": "10:00",
+        "user_confirmed": True,
+    }
+
+    # --- First booking: should SUCCEED ---
+    responses_ok = [
+        FakeCompletionResponse(
+            tool_calls=[FakeToolCall("call_book_ok", "book_appointment", json.dumps(good_args))]
+        ),
+        FakeCompletionResponse(
+            content="Your appointment has been booked for 10:00 AM on 20 December 2026."
+        ),
+    ]
+    client_ok = FakeGroqClient(responses_ok)
+    agent_ok = Agent(client=client_ok)
+    result_ok = agent_ok.handle_message(
+        session_id="session-skip-check-01",
+        user_text="Book me straight away.",
+    )
+    assert result_ok["escalated"] is False
+    assert "booked" in result_ok["reply"].lower() or result_ok["reply"] != ""
+
+    # Verify DB row created
+    with get_db(db_path=temp_db) as conn:
+        row = conn.execute(
+            "SELECT * FROM appointments WHERE date='2026-12-20' AND time_slot='10:00' AND status='booked'"
+        ).fetchone()
+        assert row is not None
+        assert row["customer_name"] == "Zara Khan"
+
+    # --- Second booking on the SAME slot: tool layer must reject (slot taken) ---
+    dup_args = {**good_args, "customer_name": "Ali Raza", "customer_email": "ali@example.com"}
+    responses_dup = [
+        FakeCompletionResponse(
+            tool_calls=[FakeToolCall("call_book_dup", "book_appointment", json.dumps(dup_args))]
+        ),
+        FakeCompletionResponse(
+            content="Sorry, that slot is already taken."
+        ),
+    ]
+    client_dup = FakeGroqClient(responses_dup)
+    agent_dup = Agent(client=client_dup)
+    result_dup = agent_dup.handle_message(
+        session_id="session-skip-check-02",
+        user_text="Book me on the same slot.",
+    )
+    # Agent must NOT crash; it should return the second turn's reply
+    assert result_dup["escalated"] is False
+    # Tool layer sends the rejection back to the LLM; LLM produces a reply
+    assert result_dup["reply"] == "Sorry, that slot is already taken."
+
+    # Confirm no second row was inserted
+    with get_db(db_path=temp_db) as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM appointments WHERE date='2026-12-20' AND time_slot='10:00'"
+        ).fetchone()[0]
+        assert count == 1  # still only the original booking
+
+    # --- Invalid date: tool layer must reject cleanly without crashing ---
+    bad_args = {**good_args, "date": "not-a-date", "time_slot": "10:00"}
+    responses_bad = [
+        FakeCompletionResponse(
+            tool_calls=[FakeToolCall("call_book_bad", "book_appointment", json.dumps(bad_args))]
+        ),
+        FakeCompletionResponse(
+            content="That date does not look right, please provide a valid date."
+        ),
+    ]
+    client_bad = FakeGroqClient(responses_bad)
+    agent_bad = Agent(client=client_bad)
+    result_bad = agent_bad.handle_message(
+        session_id="session-skip-check-03",
+        user_text="Book on a weird date.",
+    )
+    assert result_bad["escalated"] is False
+    assert result_bad["reply"] != ""
