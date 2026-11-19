@@ -232,21 +232,32 @@ async def chat_endpoint(
 
     # 2. Prompt Injection Defense
     if detect_prompt_injection(request_data.message):
+        refusal = (
+            "I can only assist with scheduling appointments and software service inquiries. "
+            "How may I help you with our services today?"
+        )
         try:
             create_security_event(
                 event_type="prompt_injection",
                 session_id=session_id,
                 ip=client_ip,
-                detail=f"Blocked prompt injection: {request_data.message[:100]}",
+                detail=_mask_pii(f"Blocked prompt injection: {request_data.message[:100]}"),
+            )
+        except Exception:
+            pass
+        try:
+            create_call_log(
+                session_id=session_id,
+                interaction_type="text",
+                transcript=_mask_pii(f"User: {request_data.message}\nAssistant: {refusal}"),
+                summary="Prompt injection blocked",
+                escalated=0,
             )
         except Exception:
             pass
         return ChatResponse(
             session_id=session_id,
-            reply=(
-                "I can only assist with scheduling appointments and software service inquiries. "
-                "How may I help you with our services today?"
-            ),
+            reply=refusal,
             escalated=False,
             booking=None,
         )
@@ -451,7 +462,7 @@ async def voice_chat_endpoint(
                 event_type="prompt_injection",
                 session_id=sid,
                 ip=client_ip,
-                detail=f"Voice injection blocked: {transcript[:100]}",
+                detail=_mask_pii(f"Voice injection blocked: {transcript[:100]}"),
             )
         except Exception:
             pass

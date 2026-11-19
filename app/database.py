@@ -629,6 +629,12 @@ def create_security_event(
     if created_at is None:
         created_at = get_utc_now()
 
+    if detail:
+        import re
+        from app.tools import mask_email, mask_phone
+        detail = re.sub(r"\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\b", lambda m: mask_email(m.group(0)), detail)
+        detail = re.sub(r"(?:\+?92[\s-]?)?0?3\d{2}[\s-]?\d{7}\b|\b\+?\d{1,4}?[\s-]?(?:\(?\d{2,4}\)?[\s-]?)?\d{3,4}[\s-]?\d{3,4}\b", lambda m: mask_phone(m.group(0)), detail)
+
     with get_db(db_path=db_path, write=True) as conn:
         cursor = conn.execute(
             """
