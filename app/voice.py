@@ -134,7 +134,7 @@ def transcribe_audio(
     )
 
     text = (response.text or "").strip()
-    if not text:
+    if not text or not re.search(r"[A-Za-z0-9\u0600-\u06FF]", text):
         raise ValueError("Empty transcription: audio was silent or unintelligible.")
     return text
 

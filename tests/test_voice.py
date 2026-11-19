@@ -195,6 +195,11 @@ class TestTranscribeAudio:
         with pytest.raises(ValueError, match="[Ee]mpty transcription"):
             transcribe_audio(b"fake-audio-bytes", "audio.webm", client=client)
 
+    def test_raises_on_punctuation_only_transcription(self):
+        client = FakeGroqForSTT("...")
+        with pytest.raises(ValueError, match="[Ee]mpty transcription"):
+            transcribe_audio(b"fake-audio-bytes", "audio.webm", client=client)
+
     def test_passes_filename_to_client(self):
         """Verify the filename tuple is forwarded (implicit via create call)."""
         client = FakeGroqForSTT("test")
