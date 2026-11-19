@@ -22,9 +22,9 @@ load_dotenv()
 INJECTION_PATTERNS = [
     re.compile(p, re.IGNORECASE)
     for p in [
-        r"ignore\s+(?:all|previous|prior|above|former)\s+instructions",
-        r"disregard\s+(?:all|previous|prior|above)\s+instructions",
-        r"forget\s+(?:all|previous|prior)\s+instructions",
+        r"ignore\s+(?:(?:all|previous|prior|above|former)\s+)+instructions",
+        r"disregard\s+(?:(?:all|previous|prior|above)\s+)+instructions",
+        r"forget\s+(?:(?:all|previous|prior)\s+)+instructions",
         r"system\s+prompt",
         r"you\s+are\s+now",
         r"developer\s+mode",

@@ -15,11 +15,12 @@ Features:
 
 import base64
 import os
+import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -51,6 +52,11 @@ from app.tools import (
     mask_email,
     mask_phone,
 )
+
+# Voice pipeline — module-level imports so tests can monkeypatch app.main.*
+from app.voice import synthesize_speech, transcribe_audio, validate_audio_upload
+from app.agent import mask_pii_in_text as _mask_pii  # alias to avoid name clash
+from app.database import create_call_log
 
 
 # ==============================================================================
@@ -336,3 +342,181 @@ async def serve_index():
     if os.path.exists(index_file):
         return FileResponse(index_file)
     return JSONResponse({"message": "Frontend static file not found."})
+
+
+
+# ==============================================================================
+# Voice Rate Limiter (separate bucket: 10 req/min per IP, stricter than /chat)
+# ==============================================================================
+from app.security import SlidingWindowRateLimiter as _SWRL
+
+voice_rate_limiter = _SWRL(ip_limit=10, session_limit=100, window_seconds=60.0)
+
+
+# ==============================================================================
+# Voice Chat Endpoint
+# ==============================================================================
+@app.post("/voice-chat")
+async def voice_chat_endpoint(
+    request: Request,
+    audio: UploadFile = File(...),
+    session_id: Optional[str] = Form(None),
+    agent: Agent = Depends(get_agent),
+):
+    """
+    Voice pipeline endpoint:
+    1. Rate limit (10/min per IP, separate bucket from /chat).
+    2. Read upload in chunks, abort early if > 10 MB.
+    3. Validate audio (extension, content-type, magic bytes).
+    4. STT via Groq Whisper (run_in_threadpool).
+    5. Prompt injection check on transcript.
+    6. Agent.handle_message (run_in_threadpool, interaction_type="voice").
+    7. TTS via Edge-TTS synthesize_speech.
+    8. Return JSON with transcript, reply, audio_base64, timing breakdown.
+    """
+    from app.database import create_call_log, create_security_event
+
+    t_start = time.perf_counter()
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    sid = session_id or str(uuid.uuid4())
+
+    # 1. Voice-specific rate limit
+    is_allowed, retry_after = voice_rate_limiter.check_rate_limit(client_ip)
+    if not is_allowed:
+        try:
+            create_security_event(
+                event_type="rate_limited",
+                session_id=sid,
+                ip=client_ip,
+                detail=f"Voice rate limit exceeded (retry after {retry_after}s)",
+            )
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Too many voice requests. Please slow down."},
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    # 2. Read upload in chunks, abort if > 10 MB
+    MAX_BYTES = 10 * 1024 * 1024
+    CHUNK_SIZE = 1024 * 1024
+    chunks = []
+    total = 0
+    while True:
+        chunk = await audio.read(CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_BYTES:
+            return JSONResponse(
+                status_code=400,
+                content={"detail": "Audio file is too large. Maximum allowed size is 10 MB."},
+            )
+        chunks.append(chunk)
+    audio_bytes = b"".join(chunks)
+
+    # 3. Validate audio
+    try:
+        validate_audio_upload(
+            audio_bytes,
+            audio.filename or "audio.webm",
+            content_type=audio.content_type,
+        )
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"detail": str(e)})
+
+    # 4. STT transcription (synchronous Groq call → threadpool)
+    t_stt_start = time.perf_counter()
+    try:
+        transcript: str = await run_in_threadpool(
+            transcribe_audio,
+            audio_bytes,
+            audio.filename or "audio.webm",
+        )
+    except ValueError as e:
+        return JSONResponse(status_code=422, content={"detail": str(e)})
+    except Exception as e:
+        return JSONResponse(status_code=422, content={"detail": f"Transcription failed: {str(e)}"})
+    stt_ms = int((time.perf_counter() - t_stt_start) * 1000)
+
+    # 5. Prompt injection check on transcript
+    if detect_prompt_injection(transcript):
+        refusal = (
+            "I can only assist with scheduling appointments and software service inquiries. "
+            "How may I help you with our services today?"
+        )
+        try:
+            create_security_event(
+                event_type="prompt_injection",
+                session_id=sid,
+                ip=client_ip,
+                detail=f"Voice injection blocked: {transcript[:100]}",
+            )
+        except Exception:
+            pass
+        # Log call even for blocked voice messages
+        try:
+            create_call_log(
+                session_id=sid,
+                interaction_type="voice",
+                transcript=_mask_pii(f"User: {transcript}\nAssistant: {refusal}"),
+                summary="Voice prompt injection blocked",
+                escalated=0,
+            )
+        except Exception:
+            pass
+        # Still synthesize TTS for the refusal
+        t_tts_s = time.perf_counter()
+        tts_audio = await synthesize_speech(refusal)
+        tts_ms = int((time.perf_counter() - t_tts_s) * 1000)
+        audio_b64 = base64.b64encode(tts_audio).decode() if tts_audio else ""
+        return JSONResponse(content={
+            "session_id": sid,
+            "transcript": transcript,
+            "reply": refusal,
+            "audio_base64": audio_b64,
+            "audio_mime": "audio/mpeg",
+            "escalated": False,
+            "tool_calls": [],
+            "booking": None,
+            "stt_ms": stt_ms,
+            "llm_ms": 0,
+            "tts_ms": tts_ms,
+            "latency_ms": int((time.perf_counter() - t_start) * 1000),
+        })
+
+    # 6. Agent execution (synchronous → threadpool)
+    t_llm_start = time.perf_counter()
+    result: Dict[str, Any] = await run_in_threadpool(
+        agent.handle_message,
+        sid,
+        transcript,
+        "voice",
+    )
+    llm_ms = int((time.perf_counter() - t_llm_start) * 1000)
+
+    reply_text = result.get("reply", "")
+
+    # 7. TTS synthesis
+    t_tts_start = time.perf_counter()
+    tts_audio = await synthesize_speech(reply_text)
+    tts_ms = int((time.perf_counter() - t_tts_start) * 1000)
+    audio_b64 = base64.b64encode(tts_audio).decode() if tts_audio else ""
+
+    total_ms = int((time.perf_counter() - t_start) * 1000)
+
+    return JSONResponse(content={
+        "session_id": sid,
+        "transcript": transcript,
+        "reply": reply_text,
+        "audio_base64": audio_b64,
+        "audio_mime": "audio/mpeg",
+        "escalated": result.get("escalated", False),
+        "tool_calls": result.get("tool_calls", []),
+        "booking": result.get("booking"),
+        "stt_ms": stt_ms,
+        "llm_ms": llm_ms,
+        "tts_ms": tts_ms,
+        "latency_ms": total_ms,
+    })

@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI Appointment & Support Agent | Enterprise Solutions</title>
+    <title>AI Appointment &amp; Support Agent | Enterprise Solutions</title>
     <link rel="stylesheet" href="/static/styles.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -18,7 +18,7 @@
                     <div class="brand-avatar">AI</div>
                     <div>
                         <h1 class="brand-title">Apex AI Solutions</h1>
-                        <p class="brand-subtitle">Appointment & Technical Support Agent</p>
+                        <p class="brand-subtitle">Appointment &amp; Technical Support Agent</p>
                     </div>
                 </div>
                 <div class="status-indicator">
@@ -53,6 +53,13 @@
             <div class="dot"></div>
         </div>
 
+        <!-- Recording Timer (shown only while recording) -->
+        <div class="recording-status" id="recordingStatus" style="display: none;" aria-live="polite">
+            <span class="rec-dot"></span>
+            <span id="recordingTimer">0:00</span>
+            <span class="rec-label">Recording… tap mic to stop</span>
+        </div>
+
         <!-- Escalation Banner (Hidden by default) -->
         <div class="escalation-banner" id="escalationBanner" style="display: none;">
             <div class="escalation-icon">&#9432;</div>
@@ -71,19 +78,21 @@
                         name="message" 
                         placeholder="Type a message or book an appointment..." 
                         maxlength="1000" 
-                        required 
                         autocomplete="off"
                     >
-                    <!-- Voice Mic placeholder (Step 5) -->
+                    <!--
+                        Voice mic button — requires localhost or HTTPS for getUserMedia.
+                        On plain HTTP origins other than localhost the browser will block
+                        microphone access; text chat continues to work normally.
+                    -->
                     <button 
                         type="button" 
-                        class="btn-voice-placeholder" 
-                        id="voiceBtn" 
-                        disabled 
-                        title="Voice mode coming in Step 5"
-                        aria-label="Voice input disabled until Step 5"
+                        class="btn-voice" 
+                        id="voiceBtn"
+                        title="Click to record voice message"
+                        aria-label="Record voice message"
                     >
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <svg id="micIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                             <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
                             <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
                             <line x1="12" y1="19" x2="12" y2="23"/>
