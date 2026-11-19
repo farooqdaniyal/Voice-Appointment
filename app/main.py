@@ -1,1 +1,338 @@
-"""FastAPI Application Entrypoint (Placeholder for Step 1)."""
+"""
+FastAPI Application Gateway & Web Interface
+Enterprise Voice & Text-Controlled AI Appointment & Support Agent
+
+Features:
+- FastAPI gateway with lifespan management (DB initialization and shared Agent).
+- Security middleware: CORS restricted to localhost, secure headers (nosniff, DENY, strict-origin).
+- Global exception handler shielding stack traces.
+- POST /chat with Pydantic validation, sliding window rate limiter, prompt injection defense,
+  verification lockout tracking, and booking summary extraction.
+- Public slot inspection endpoint (GET /slots/{date}) and health check (GET /health).
+- Protected admin endpoints (GET /admin/*) via X-Admin-Password or Basic Auth with PII masking.
+- Static file serving for pure HTML/CSS/JS web UI.
+"""
+
+import base64
+import os
+import uuid
+from contextlib import asynccontextmanager
+from typing import Any, Dict, List, Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.base import BaseHTTPMiddleware
+
+from app.agent import Agent
+from app.database import (
+    create_security_event,
+    get_admin_stats,
+    get_all_appointments,
+    get_call_logs,
+    get_db,
+    get_security_events,
+    get_utc_now,
+    init_db,
+)
+from app.schemas import ChatRequest, ChatResponse, HealthResponse
+from app.security import (
+    detect_prompt_injection,
+    rate_limiter,
+    verification_lockout,
+    verify_admin,
+)
+from app.tools import (
+    GENERIC_MISMATCH_MSG,
+    check_available_slots,
+    get_now_pkt,
+    mask_email,
+    mask_phone,
+)
+
+
+# ==============================================================================
+# Application Lifespan
+# ==============================================================================
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize database and instantiate shared Agent instance on startup."""
+    init_db()
+    app.state.agent = Agent()
+    yield
+
+
+# ==============================================================================
+# FastAPI App Initialization
+# ==============================================================================
+app = FastAPI(
+    title="AI Appointment & Support Agent",
+    version="1.0.0",
+    description="Enterprise Voice & Text-Controlled AI Appointment & Support Agent Gateway",
+    lifespan=lifespan,
+)
+
+
+# ==============================================================================
+# Security Middleware & Headers
+# ==============================================================================
+# CORS restricted to localhost origins
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost",
+        "http://localhost:8000",
+        "http://127.0.0.1",
+        "http://127.0.0.1:8000",
+    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Enforces standard security headers on every response."""
+
+    async def dispatch(self, request: Request, call_next):
+        response: Response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        return response
+
+
+app.add_middleware(SecurityHeadersMiddleware)
+
+
+# ==============================================================================
+# Global Exception Handler (Zero Stack Trace Leakage)
+# ==============================================================================
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Catch-all unhandled exception handler that never leaks stack traces."""
+    # Capture client IP
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    try:
+        create_security_event(
+            event_type="invalid_input",
+            ip=client_ip,
+            detail=f"Unhandled internal server exception: {type(exc).__name__}",
+        )
+    except Exception:
+        pass
+
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": "Internal server error. Please try again later."},
+    )
+
+
+# ==============================================================================
+# Dependency Injection Providers
+# ==============================================================================
+def get_agent(request: Request) -> Agent:
+    """Dependency provider for Agent instance (supports test overriding)."""
+    return request.app.state.agent
+
+
+def require_admin(
+    request: Request,
+    x_admin_password: Optional[str] = Header(None, alias="X-Admin-Password"),
+    authorization: Optional[str] = Header(None),
+) -> bool:
+    """
+    Authenticate admin requests via X-Admin-Password header or HTTP Basic Auth.
+    """
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    provided_password = x_admin_password
+
+    # Fallback to HTTP Basic Auth if header absent
+    if not provided_password and authorization and authorization.startswith("Basic "):
+        try:
+            encoded_creds = authorization.split(" ", 1)[1]
+            decoded = base64.b64decode(encoded_creds).decode("utf-8")
+            if ":" in decoded:
+                _, provided_password = decoded.split(":", 1)
+        except Exception:
+            provided_password = None
+
+    if not verify_admin(provided_password, client_ip):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Unauthorized: invalid or missing admin credentials.",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return True
+
+
+# ==============================================================================
+# Public API Routes
+# ==============================================================================
+@app.get("/health", response_model=HealthResponse)
+async def health_check():
+    """Service health inspection endpoint."""
+    return HealthResponse(
+        status="healthy",
+        database="connected",
+        timestamp=get_utc_now(),
+    )
+
+
+@app.get("/slots/{date}")
+async def get_slots(date: str):
+    """Public endpoint to inspect available appointment slots for a given date."""
+    result = check_available_slots(date)
+    return result
+
+
+@app.post("/chat", response_model=ChatResponse)
+async def chat_endpoint(
+    request_data: ChatRequest,
+    request: Request,
+    agent: Agent = Depends(get_agent),
+):
+    """
+    Core conversational endpoint:
+    1. Extracts client IP and ensures valid session_id (generates UUID4 if omitted).
+    2. Rate limits requests (max 20/min per IP, 30/min per session).
+    3. Blocks prompt injection attacks with polite refusal.
+    4. Evaluates verification lockout for appointment modification attempts.
+    5. Dispatches dialogue to Agent brain in threadpool.
+    6. Extracts confirmation card payload if a booking occurred.
+    """
+    client_ip = request.client.host if request.client else "127.0.0.1"
+    session_id = request_data.session_id or str(uuid.uuid4())
+
+    # 1. Sliding Window Rate Limiting
+    is_allowed, retry_after = rate_limiter.check_rate_limit(client_ip, session_id)
+    if not is_allowed:
+        try:
+            create_security_event(
+                event_type="rate_limited",
+                session_id=session_id,
+                ip=client_ip,
+                detail=f"Rate limit exceeded (retry after {retry_after}s)",
+            )
+        except Exception:
+            pass
+        return JSONResponse(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            content={"detail": "Too many requests. Please slow down."},
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    # 2. Prompt Injection Defense
+    if detect_prompt_injection(request_data.message):
+        try:
+            create_security_event(
+                event_type="prompt_injection",
+                session_id=session_id,
+                ip=client_ip,
+                detail=f"Blocked prompt injection: {request_data.message[:100]}",
+            )
+        except Exception:
+            pass
+        return ChatResponse(
+            session_id=session_id,
+            reply=(
+                "I can only assist with scheduling appointments and software service inquiries. "
+                "How may I help you with our services today?"
+            ),
+            escalated=False,
+            booking=None,
+        )
+
+    # 3. Verification Lockout Evaluation
+    is_locked, lockout_retry = verification_lockout.is_locked(session_id, client_ip)
+    user_msg_lower = request_data.message.lower()
+    modifying_keywords = ("cancel", "reschedule", "mansookh", "badal", "change")
+
+    if is_locked and any(kw in user_msg_lower for kw in modifying_keywords):
+        return ChatResponse(
+            session_id=session_id,
+            reply=(
+                "Verification is temporarily locked due to multiple failed attempts. "
+                f"Please try again in {lockout_retry} seconds or contact our team directly."
+            ),
+            escalated=True,
+            booking=None,
+        )
+
+    # 4. Agent Execution in Threadpool
+    result: Dict[str, Any] = await run_in_threadpool(
+        agent.handle_message,
+        session_id,
+        request_data.message,
+        "text",
+    )
+
+    # 5. Verification Lockout Tracking Hook
+    if GENERIC_MISMATCH_MSG in result.get("reply", ""):
+        verification_lockout.record_failure(session_id, client_ip)
+
+    # 6. Extract Booking Summary
+    booking_payload = result.get("booking")
+
+    return ChatResponse(
+        session_id=session_id,
+        reply=result["reply"],
+        escalated=result["escalated"],
+        booking=booking_payload,
+    )
+
+
+# ==============================================================================
+# Protected Admin Routes
+# ==============================================================================
+@app.get("/admin/appointments", dependencies=[Depends(require_admin)])
+async def admin_get_appointments():
+    """Retrieve all appointments with PII masking."""
+    rows = get_all_appointments(limit=200)
+    masked_appointments = []
+    for r in rows:
+        item = dict(r)
+        item["customer_phone"] = mask_phone(item["customer_phone"])
+        item["customer_email"] = mask_email(item["customer_email"])
+        masked_appointments.append(item)
+    return masked_appointments
+
+
+@app.get("/admin/logs", dependencies=[Depends(require_admin)])
+async def admin_get_logs():
+    """Retrieve recent call/chat interaction logs."""
+    return get_call_logs(limit=100)
+
+
+@app.get("/admin/security-events", dependencies=[Depends(require_admin)])
+async def admin_get_security_events():
+    """Retrieve recent security audit logs."""
+    return get_security_events(limit=100)
+
+
+@app.get("/admin/stats", dependencies=[Depends(require_admin)])
+async def admin_get_stats():
+    """Retrieve aggregate operational metrics."""
+    now_pkt = get_now_pkt()
+    today_str = now_pkt.strftime("%Y-%m-%d")
+    stats = get_admin_stats(today_date=today_str)
+    return stats
+
+
+# ==============================================================================
+# Static Files & Frontend Mount
+# ==============================================================================
+static_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static")
+if os.path.exists(static_dir):
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
+
+
+@app.get("/", response_class=FileResponse)
+async def serve_index():
+    """Serve pure HTML/CSS/JS web UI."""
+    index_file = os.path.join(static_dir, "index.html")
+    if os.path.exists(index_file):
+        return FileResponse(index_file)
+    return JSONResponse({"message": "Frontend static file not found."})

@@ -254,6 +254,36 @@ ON call_logs(session_id);
 
 CREATE INDEX IF NOT EXISTS idx_call_logs_created 
 ON call_logs(created_at);
+
+-- =============================================================================
+-- Security Events Table
+-- Tracks security events: prompt injections, rate limits, lockouts, auth failures.
+-- =============================================================================
+CREATE TABLE IF NOT EXISTS security_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT,
+    ip TEXT,
+    event_type TEXT NOT NULL CHECK (
+        event_type IN (
+            'prompt_injection',
+            'rate_limited',
+            'verification_lockout',
+            'auth_failure',
+            'invalid_input'
+        )
+    ),
+    detail TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_security_events_session 
+ON security_events(session_id);
+
+CREATE INDEX IF NOT EXISTS idx_security_events_ip 
+ON security_events(ip);
+
+CREATE INDEX IF NOT EXISTS idx_security_events_created 
+ON security_events(created_at);
 """
 
 
@@ -585,3 +615,131 @@ def get_call_logs(
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def create_security_event(
+    event_type: str,
+    session_id: Optional[str] = None,
+    ip: Optional[str] = None,
+    detail: Optional[str] = None,
+    created_at: Optional[str] = None,
+    db_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Record a security event (e.g. prompt_injection, rate_limited, etc.)."""
+    if created_at is None:
+        created_at = get_utc_now()
+
+    with get_db(db_path=db_path, write=True) as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO security_events (
+                session_id,
+                ip,
+                event_type,
+                detail,
+                created_at
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                ip,
+                event_type,
+                detail,
+                created_at,
+            ),
+        )
+        event_id = cursor.lastrowid
+        row = conn.execute("SELECT * FROM security_events WHERE id = ?", (event_id,)).fetchone()
+        return dict(row) if row else {}
+
+
+def get_security_events(
+    limit: int = 100, db_path: Optional[Union[str, Path]] = None
+) -> List[Dict[str, Any]]:
+    """Retrieve the most recent security events."""
+    with get_db(db_path=db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM security_events 
+            ORDER BY id DESC 
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_all_appointments(
+    limit: int = 200, db_path: Optional[Union[str, Path]] = None
+) -> List[Dict[str, Any]]:
+    """Retrieve all appointments ordered by id DESC."""
+    with get_db(db_path=db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM appointments 
+            ORDER BY id DESC 
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_admin_stats(
+    today_date: str, db_path: Optional[Union[str, Path]] = None
+) -> Dict[str, Any]:
+    """
+    Compute aggregate operational stats:
+    - total_bookings
+    - available_slots_today (16 minus booked slots for today_date)
+    - text_sessions vs voice_sessions
+    - escalated_count
+    - blocked_attacks_count
+    - avg_latency_ms
+    """
+    with get_db(db_path=db_path) as conn:
+        # Total active bookings
+        total_bookings = conn.execute(
+            "SELECT COUNT(*) FROM appointments WHERE status = 'booked'"
+        ).fetchone()[0]
+
+        # Booked slots today
+        booked_today = conn.execute(
+            "SELECT COUNT(*) FROM appointments WHERE date = ? AND status = 'booked'",
+            (today_date,),
+        ).fetchone()[0]
+        available_slots_today = max(0, 16 - booked_today)
+
+        # Call logs metrics
+        text_sessions = conn.execute(
+            "SELECT COUNT(*) FROM call_logs WHERE interaction_type = 'text'"
+        ).fetchone()[0]
+        voice_sessions = conn.execute(
+            "SELECT COUNT(*) FROM call_logs WHERE interaction_type = 'voice'"
+        ).fetchone()[0]
+        escalated_count = conn.execute(
+            "SELECT COUNT(*) FROM call_logs WHERE escalated = 1"
+        ).fetchone()[0]
+        
+        avg_row = conn.execute(
+            "SELECT AVG(latency_ms) FROM call_logs WHERE latency_ms IS NOT NULL"
+        ).fetchone()[0]
+        avg_latency_ms = round(float(avg_row), 1) if avg_row is not None else 0
+
+        # Blocked security events count
+        blocked_attacks_count = conn.execute(
+            """
+            SELECT COUNT(*) FROM security_events 
+            WHERE event_type IN ('prompt_injection', 'rate_limited', 'verification_lockout', 'auth_failure')
+            """
+        ).fetchone()[0]
+
+        return {
+            "total_bookings": total_bookings,
+            "available_slots_today": available_slots_today,
+            "text_sessions": text_sessions,
+            "voice_sessions": voice_sessions,
+            "escalated_count": escalated_count,
+            "blocked_attacks_count": blocked_attacks_count,
+            "avg_latency_ms": avg_latency_ms,
+        }

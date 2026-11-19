@@ -325,6 +325,7 @@ class Agent:
         escalation_reason: Optional[str] = None
         executed_tool_calls: List[Dict[str, Any]] = []
         final_reply: str = ""
+        booking_data: Optional[Dict[str, Any]] = None
 
         max_iterations = 5
         iteration = 0
@@ -383,6 +384,8 @@ class Agent:
 
                         # Execute tool
                         tool_result = self._execute_tool(fname, parsed_args)
+                        if fname in ("book_appointment", "reschedule_appointment") and tool_result.get("success"):
+                            booking_data = tool_result.get("data")
 
                         turn_messages.append({
                             "role": "tool",
@@ -437,4 +440,5 @@ class Agent:
             "escalated": turn_escalated,
             "tool_calls": executed_tool_calls,
             "latency_ms": latency_ms,
+            "booking": booking_data,
         }

@@ -1,14 +1,106 @@
-<!-- Voice & Text AI Appointment Agent Frontend (Placeholder for Step 1) -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI Appointment & Support Agent</title>
-    <link rel="stylesheet" href="style.css">
+    <title>AI Appointment & Support Agent | Enterprise Solutions</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 </head>
 <body>
-    <div id="app"></div>
-    <script src="app.js"></script>
+    <div class="chat-container">
+        <!-- Header -->
+        <header class="chat-header">
+            <div class="header-main">
+                <div class="brand">
+                    <div class="brand-avatar">AI</div>
+                    <div>
+                        <h1 class="brand-title">Apex AI Solutions</h1>
+                        <p class="brand-subtitle">Appointment & Technical Support Agent</p>
+                    </div>
+                </div>
+                <div class="status-indicator">
+                    <span class="status-dot"></span>
+                    <span class="status-text">Online</span>
+                </div>
+            </div>
+
+            <!-- Service Pills -->
+            <div class="service-pills" id="servicePills" aria-label="Available Services">
+                <button type="button" class="pill" data-service="Custom AI Solutions">Custom AI Solutions</button>
+                <button type="button" class="pill" data-service="RAG Systems">RAG Systems</button>
+                <button type="button" class="pill" data-service="Full-Stack Web Dev">Full-Stack Web Dev</button>
+                <button type="button" class="pill" data-service="Workflow Automation">Workflow Automation</button>
+            </div>
+        </header>
+
+        <!-- Message Dialogue Area -->
+        <main class="chat-messages" id="chatMessages" role="log" aria-live="polite">
+            <div class="message-wrapper assistant">
+                <div class="message-bubble">
+                    <p class="message-text">Hello! I am your AI assistant for Apex AI Solutions. I can check slot availability, book an appointment, or reschedule/cancel existing bookings. How can I help you today?</p>
+                    <span class="message-time">Just now</span>
+                </div>
+            </div>
+        </main>
+
+        <!-- Typing Indicator -->
+        <div class="typing-indicator" id="typingIndicator" aria-hidden="true" style="display: none;">
+            <div class="dot"></div>
+            <div class="dot"></div>
+            <div class="dot"></div>
+        </div>
+
+        <!-- Escalation Banner (Hidden by default) -->
+        <div class="escalation-banner" id="escalationBanner" style="display: none;">
+            <div class="escalation-icon">&#9432;</div>
+            <div class="escalation-content">
+                <strong>Talk to a human:</strong> This request has been escalated to our senior engineering team. A specialist will follow up with you.
+            </div>
+        </div>
+
+        <!-- Input Bar -->
+        <footer class="chat-input-bar">
+            <form id="chatForm" class="chat-form" autocomplete="off">
+                <div class="input-wrapper">
+                    <input 
+                        type="text" 
+                        id="messageInput" 
+                        name="message" 
+                        placeholder="Type a message or book an appointment..." 
+                        maxlength="1000" 
+                        required 
+                        autocomplete="off"
+                    >
+                    <!-- Voice Mic placeholder (Step 5) -->
+                    <button 
+                        type="button" 
+                        class="btn-voice-placeholder" 
+                        id="voiceBtn" 
+                        disabled 
+                        title="Voice mode coming in Step 5"
+                        aria-label="Voice input disabled until Step 5"
+                    >
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                            <line x1="12" y1="19" x2="12" y2="23"/>
+                            <line x1="8" y1="23" x2="16" y2="23"/>
+                        </svg>
+                    </button>
+                </div>
+                <button type="submit" class="btn-send" id="sendBtn" aria-label="Send Message">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <line x1="22" y1="2" x2="11" y2="13"/>
+                        <polygon points="22 2 15 22 11 13 2 9 22 2"/>
+                    </svg>
+                </button>
+            </form>
+        </footer>
+    </div>
+
+    <script src="/static/app.js"></script>
 </body>
 </html>
