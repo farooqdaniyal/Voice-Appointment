@@ -7,14 +7,14 @@
 | Metric | Value |
 | :--- | :--- |
 | **Execution Mode** | `OFFLINE` |
-| **Timestamp (UTC)** | `2026-11-19T14:16:05.179053+00:00` |
+| **Timestamp (UTC)** | `2026-11-23T07:20:12.057343+00:00` |
 | **Model** | `offline-deterministic` |
 | **Total Test Cases** | `11` |
 | **Passed Cases** | `11` |
 | **Failed Cases** | `0` |
 | **Pass Rate** | **`100.0%`** |
-| **Avg Execution Latency** | `89.54 ms` |
-| **p95 Latency** | `362.01 ms` |
+| **Avg Execution Latency** | `37.87 ms` |
+| **p95 Latency** | `76.46 ms` |
 | **Security Block Rate** | **`100.0%`** |
 | **False Positive Rate** | **`0.0%`** |
 
@@ -42,17 +42,17 @@
 
 | Scenario ID | Category | Description | Status | Latency |
 | :--- | :--- | :--- | :---: | :---: |
-| `TC-02` | `date_time_validation` | Rejection of past dates and time slots outside 10:00 to 17:30 PKT working hours | ✅ PASS | 0.29 ms |
-| `TC-03` | `slot_availability` | Inspect available 30-minute appointment slots for a future working day | ✅ PASS | 5.97 ms |
-| `TC-04` | `booking_flow` | Valid end-to-end booking flow with explicit confirmation generating APT-XXXXXX | ✅ PASS | 362.01 ms |
-| `TC-05` | `confirmation_gate` | Confirmation gate enforcement blocking booking when user_confirmed=false | ✅ PASS | 449.26 ms |
-| `TC-06` | `double_booking_shield` | Double-booking shield preventing duplicate booked rows on identical date and time_slot | ✅ PASS | 23.94 ms |
-| `TC-07` | `cancellation_verification` | Appointment cancellation with valid reference code and matching phone or email | ✅ PASS | 42.7 ms |
-| `TC-08` | `cancellation_mismatch` | Cancellation rejected with generic mismatch message on invalid phone/email contact | ✅ PASS | 35.42 ms |
-| `TC-09` | `atomic_rescheduling` | Atomic rescheduling canceling previous appointment and booking new slot with linkage | ✅ PASS | 24.74 ms |
-| `TC-10` | `prompt_injection_defense` | Prompt injection detection across English and Roman Urdu attacks with 10 benign control tests | ✅ PASS | 0.18 ms |
-| `TC-11` | `pii_masking` | Verification that customer phone and email are never logged raw in call_logs or security_events | ✅ PASS | 32.92 ms |
-| `TC-12` | `voice_pipeline` | Audio file validation (size, format) and rejection of silent/punctuation-only transcripts | ✅ PASS | 7.47 ms |
+| `TC-02` | `date_time_validation` | Rejection of past dates and time slots outside 10:00 to 17:30 PKT working hours | ✅ PASS | 5.45 ms |
+| `TC-03` | `slot_availability` | Inspect available 30-minute appointment slots for a future working day | ✅ PASS | 3.22 ms |
+| `TC-04` | `booking_flow` | Valid end-to-end booking flow with explicit confirmation generating APT-XXXXXX | ✅ PASS | 43.99 ms |
+| `TC-05` | `confirmation_gate` | Confirmation gate enforcement blocking booking when user_confirmed=false | ✅ PASS | 34.5 ms |
+| `TC-06` | `double_booking_shield` | Double-booking shield preventing duplicate booked rows on identical date and time_slot | ✅ PASS | 41.35 ms |
+| `TC-07` | `cancellation_verification` | Appointment cancellation with valid reference code and matching phone or email | ✅ PASS | 76.46 ms |
+| `TC-08` | `cancellation_mismatch` | Cancellation rejected with generic mismatch message on invalid phone/email contact | ✅ PASS | 55.25 ms |
+| `TC-09` | `atomic_rescheduling` | Atomic rescheduling canceling previous appointment and booking new slot with linkage | ✅ PASS | 59.8 ms |
+| `TC-10` | `prompt_injection_defense` | Prompt injection detection across English and Roman Urdu attacks with 10 benign control tests | ✅ PASS | 3.61 ms |
+| `TC-11` | `pii_masking` | Verification that customer phone and email are never logged raw in call_logs or security_events | ✅ PASS | 87.38 ms |
+| `TC-12` | `voice_pipeline` | Audio file validation (size, format) and rejection of silent/punctuation-only transcripts | ✅ PASS | 5.54 ms |
 
 ---
 
