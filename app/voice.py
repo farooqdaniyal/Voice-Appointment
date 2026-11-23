@@ -40,6 +40,20 @@ MAGIC_SIGNATURES = [
 
 ALLOWED_CONTENT_TYPE_PREFIXES = ("audio/", "video/webm", "video/mp4")
 
+# Whisper common silence hallucination phrases (normalized lowercase without punctuation)
+WHISPER_SILENCE_HALLUCINATIONS = {
+    "thank you",
+    "thanks for watching",
+    "thank you for watching",
+    "you",
+    "bye",
+    "bye bye",
+    "subtitles by",
+    "subtitles",
+    "watching",
+    "amara org",
+}
+
 
 def _has_valid_magic(data: bytes) -> bool:
     """Return True if the first bytes match any known audio container signature."""
@@ -47,6 +61,19 @@ def _has_valid_magic(data: bytes) -> bool:
         end = offset + len(magic)
         if len(data) >= end and data[offset:end] == magic:
             return True
+    return False
+
+
+def _is_silence_hallucination(text: str) -> bool:
+    """
+    Check if transcript matches known Whisper silence hallucinations.
+    Normalizes by stripping non-alphanumeric characters and collapsing whitespace.
+    """
+    cleaned = re.sub(r"[^\w\s]", "", text).strip().lower()
+    if cleaned in WHISPER_SILENCE_HALLUCINATIONS:
+        return True
+    if cleaned.startswith("subtitles by"):
+        return True
     return False
 
 
@@ -89,12 +116,11 @@ def validate_audio_upload(
                 f"Expected audio or video/webm content."
             )
 
-    # 5. Sanity-check magic bytes (skip for very small test payloads < 4 bytes)
-    if len(audio_bytes) >= 4 and not _has_valid_magic(audio_bytes):
-        # Allow it if extension is wav/webm/mp3/ogg/mp4/m4a — magic may be absent
-        # in some browser recordings. We only hard-reject if content_type was also wrong.
-        # This keeps the check advisory when only bytes are available.
-        pass  # Non-fatal: rely on STT to reject garbage data
+    # 5. Verify magic bytes signature
+    if not _has_valid_magic(audio_bytes):
+        raise ValueError(
+            "Invalid audio file signature. The uploaded file does not match a recognized audio format."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -118,7 +144,7 @@ def transcribe_audio(
         Stripped transcription text.
 
     Raises:
-        ValueError: If the transcription result is empty.
+        ValueError: If the transcription result is empty or a silence hallucination.
     """
     if client is None:
         import groq
@@ -134,7 +160,7 @@ def transcribe_audio(
     )
 
     text = (response.text or "").strip()
-    if not text or not re.search(r"[A-Za-z0-9\u0600-\u06FF]", text):
+    if not text or not re.search(r"[A-Za-z0-9\u0600-\u06FF]", text) or _is_silence_hallucination(text):
         raise ValueError("Empty transcription: audio was silent or unintelligible.")
     return text
 

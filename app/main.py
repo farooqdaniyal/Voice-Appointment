@@ -14,6 +14,7 @@ Features:
 """
 
 import base64
+import logging
 import os
 import time
 import uuid
@@ -38,7 +39,9 @@ from app.database import (
     get_utc_now,
     init_db,
 )
-from app.schemas import ChatRequest, ChatResponse, HealthResponse
+from app.schemas import ChatRequest, ChatResponse, HealthResponse, UUID4_PATTERN
+
+logger = logging.getLogger("app.main")
 from app.security import (
     detect_prompt_injection,
     rate_limiter,
@@ -119,6 +122,7 @@ app.add_middleware(SecurityHeadersMiddleware)
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     """Catch-all unhandled exception handler that never leaks stack traces."""
+    logger.exception(f"Unhandled exception on {request.method} {request.url.path}: {exc}")
     # Capture client IP
     client_ip = request.client.host if request.client else "127.0.0.1"
     try:
@@ -134,6 +138,43 @@ async def global_exception_handler(request: Request, exc: Exception):
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={"detail": "Internal server error. Please try again later."},
     )
+
+
+# ==============================================================================
+# Shared Security & Verification Helpers
+# ==============================================================================
+MODIFYING_KEYWORDS = ("cancel", "reschedule", "mansookh", "badal", "change")
+
+
+def check_verification_lockout(session_id: str, client_ip: str, message: str) -> Optional[str]:
+    """
+    Check if session/IP is locked out for appointment modification requests.
+    Returns lockout reply text if blocked, or None if allowed.
+    """
+    is_locked, lockout_retry = verification_lockout.is_locked(session_id, client_ip)
+    if is_locked:
+        msg_lower = message.lower()
+        if any(kw in msg_lower for kw in MODIFYING_KEYWORDS):
+            return (
+                "Verification is temporarily locked due to multiple failed attempts. "
+                f"Please try again in {lockout_retry} seconds or contact our team directly."
+            )
+    return None
+
+
+def handle_verification_outcome(session_id: str, client_ip: str, reply: str) -> None:
+    """Record verification failure if agent reply contains generic mismatch message."""
+    if GENERIC_MISMATCH_MSG in reply:
+        verification_lockout.record_failure(session_id, client_ip)
+
+
+def _resolve_session_id(session_id: Optional[str]) -> str:
+    """Validate incoming session_id as UUID4; generate a fresh UUID4 if missing or invalid."""
+    if session_id:
+        clean = str(session_id).strip().lower()
+        if UUID4_PATTERN.match(clean):
+            return clean
+    return str(uuid.uuid4())
 
 
 # ==============================================================================
@@ -263,17 +304,11 @@ async def chat_endpoint(
         )
 
     # 3. Verification Lockout Evaluation
-    is_locked, lockout_retry = verification_lockout.is_locked(session_id, client_ip)
-    user_msg_lower = request_data.message.lower()
-    modifying_keywords = ("cancel", "reschedule", "mansookh", "badal", "change")
-
-    if is_locked and any(kw in user_msg_lower for kw in modifying_keywords):
+    lockout_reply = check_verification_lockout(session_id, client_ip, request_data.message)
+    if lockout_reply:
         return ChatResponse(
             session_id=session_id,
-            reply=(
-                "Verification is temporarily locked due to multiple failed attempts. "
-                f"Please try again in {lockout_retry} seconds or contact our team directly."
-            ),
+            reply=lockout_reply,
             escalated=True,
             booking=None,
         )
@@ -287,8 +322,7 @@ async def chat_endpoint(
     )
 
     # 5. Verification Lockout Tracking Hook
-    if GENERIC_MISMATCH_MSG in result.get("reply", ""):
-        verification_lockout.record_failure(session_id, client_ip)
+    handle_verification_outcome(session_id, client_ip, result.get("reply", ""))
 
     # 6. Extract Booking Summary
     booking_payload = result.get("booking")
@@ -389,7 +423,7 @@ async def voice_chat_endpoint(
 
     t_start = time.perf_counter()
     client_ip = request.client.host if request.client else "127.0.0.1"
-    sid = session_id or str(uuid.uuid4())
+    sid = _resolve_session_id(session_id)
 
     # 1. Voice-specific rate limit
     is_allowed, retry_after = voice_rate_limiter.check_rate_limit(client_ip)
@@ -448,7 +482,11 @@ async def voice_chat_endpoint(
     except ValueError as e:
         return JSONResponse(status_code=422, content={"detail": str(e)})
     except Exception as e:
-        return JSONResponse(status_code=422, content={"detail": f"Transcription failed: {str(e)}"})
+        logger.error(f"Upstream STT error during transcription: {e}", exc_info=True)
+        return JSONResponse(
+            status_code=502,
+            content={"detail": "Speech-to-text service is temporarily unavailable. Please try again later."},
+        )
     stt_ms = int((time.perf_counter() - t_stt_start) * 1000)
 
     # 5. Prompt injection check on transcript
@@ -497,6 +535,28 @@ async def voice_chat_endpoint(
             "latency_ms": int((time.perf_counter() - t_start) * 1000),
         })
 
+    # 5b. Shared Verification Lockout Check
+    lockout_reply = check_verification_lockout(sid, client_ip, transcript)
+    if lockout_reply:
+        t_tts_s = time.perf_counter()
+        tts_audio = await synthesize_speech(lockout_reply)
+        tts_ms = int((time.perf_counter() - t_tts_s) * 1000)
+        audio_b64 = base64.b64encode(tts_audio).decode() if tts_audio else ""
+        return JSONResponse(content={
+            "session_id": sid,
+            "transcript": transcript,
+            "reply": lockout_reply,
+            "audio_base64": audio_b64,
+            "audio_mime": "audio/mpeg",
+            "escalated": True,
+            "tool_calls": [],
+            "booking": None,
+            "stt_ms": stt_ms,
+            "llm_ms": 0,
+            "tts_ms": tts_ms,
+            "latency_ms": int((time.perf_counter() - t_start) * 1000),
+        })
+
     # 6. Agent execution (synchronous → threadpool)
     t_llm_start = time.perf_counter()
     result: Dict[str, Any] = await run_in_threadpool(
@@ -508,6 +568,9 @@ async def voice_chat_endpoint(
     llm_ms = int((time.perf_counter() - t_llm_start) * 1000)
 
     reply_text = result.get("reply", "")
+
+    # Verification Lockout Tracking Hook
+    handle_verification_outcome(sid, client_ip, reply_text)
 
     # 7. TTS synthesis
     t_tts_start = time.perf_counter()

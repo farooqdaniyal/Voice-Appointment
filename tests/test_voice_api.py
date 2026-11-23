@@ -182,20 +182,24 @@ def test_voice_chat_unsupported_extension_returns_400(client, temp_db):
     assert "Unsupported" in resp.json()["detail"]
 
 
-def test_voice_chat_oversize_audio_returns_400(client, temp_db, monkeypatch):
-    """Audio > 10 MB → 400. We simulate this via validate_audio_upload raising ValueError."""
-    def _reject_oversize(audio_bytes, filename, content_type=None):
-        raise ValueError("Audio file is too large. Maximum allowed size is 10 MB.")
+def test_voice_chat_invalid_magic_bytes_returns_400(client, temp_db):
+    """Uploading audio with invalid/spoofed magic bytes returns 400."""
+    bad_bytes = b"FAKE" + b"\x00" * 50
+    resp = _voice_post(client, bad_bytes, filename="audio.wav", content_type="audio/wav")
+    assert resp.status_code == 400
+    assert "signature" in resp.json()["detail"].lower()
 
-    monkeypatch.setattr("app.main.validate_audio_upload", _reject_oversize)
 
-    resp = _voice_post(client, _webm_bytes(), filename="audio.webm", content_type="audio/webm")
+def test_voice_chat_oversize_audio_returns_400(client, temp_db):
+    """Audio > 10 MB sends real >10 MB payload directly through TestClient without mocking."""
+    oversize_bytes = b"RIFF" + b"\x00" * (10 * 1024 * 1024 + 1024)
+    resp = _voice_post(client, oversize_bytes, filename="huge.wav", content_type="audio/wav")
     assert resp.status_code == 400
     assert "10 MB" in resp.json()["detail"] or "large" in resp.json()["detail"].lower()
 
 
 # ==============================================================================
-# 3. Empty / unintelligible transcription → 422
+# 3. Empty / unintelligible transcription → 422 & Upstream STT → 502
 # ==============================================================================
 
 def test_voice_chat_empty_transcription_returns_422(client, temp_db, monkeypatch):
@@ -208,6 +212,19 @@ def test_voice_chat_empty_transcription_returns_422(client, temp_db, monkeypatch
     resp = _voice_post(client, _webm_bytes())
     assert resp.status_code == 422
     assert "transcription" in resp.json()["detail"].lower() or "unintelligible" in resp.json()["detail"].lower()
+
+
+def test_voice_chat_upstream_stt_error_returns_502(client, temp_db, monkeypatch):
+    """Upstream STT unexpected exception returns 502 with generic error message without leaking internals."""
+    def _raise_upstream(*a, **kw):
+        raise RuntimeError("upstream internal secret error")
+
+    monkeypatch.setattr("app.main.transcribe_audio", _raise_upstream)
+
+    resp = _voice_post(client, _webm_bytes())
+    assert resp.status_code == 502
+    assert resp.json()["detail"] == "Speech-to-text service is temporarily unavailable. Please try again later."
+    assert "secret" not in resp.text
 
 
 # ==============================================================================
@@ -289,24 +306,94 @@ def test_voice_chat_tts_failure_still_returns_200(client, temp_db, monkeypatch):
 
 
 # ==============================================================================
-# 7. Session_id forwarding
+# 7. Session_id forwarding & Validation
 # ==============================================================================
 
 def test_voice_chat_session_id_returned(client, temp_db, monkeypatch):
-    """Provided session_id must be echoed back in response."""
+    """Provided valid UUID4 session_id must be echoed back in response."""
+    import uuid
+    valid_sid = str(uuid.uuid4())
     monkeypatch.setattr("app.main.transcribe_audio", lambda *a, **kw: "Hello")
     monkeypatch.setattr("app.main.synthesize_speech", AsyncMock(return_value=b""))
 
-    resp = _voice_post(client, _webm_bytes(), session_id="my-fixed-session-id")
+    resp = _voice_post(client, _webm_bytes(), session_id=valid_sid)
     assert resp.status_code == 200
-    assert resp.json()["session_id"] == "my-fixed-session-id"
+    assert resp.json()["session_id"] == valid_sid
+
+
+def test_voice_chat_invalid_session_id_generates_fresh_uuid(client, temp_db, monkeypatch):
+    """Non-UUID session_id causes server to generate a fresh valid UUID4."""
+    from app.schemas import UUID4_PATTERN
+    monkeypatch.setattr("app.main.transcribe_audio", lambda *a, **kw: "Hello")
+    monkeypatch.setattr("app.main.synthesize_speech", AsyncMock(return_value=b""))
+
+    resp = _voice_post(client, _webm_bytes(), session_id="not-a-uuid")
+    assert resp.status_code == 200
+    new_sid = resp.json()["session_id"]
+    assert new_sid != "not-a-uuid"
+    assert UUID4_PATTERN.match(new_sid) is not None
 
 
 def test_voice_chat_generates_session_id_when_missing(client, temp_db, monkeypatch):
     """When session_id is omitted, server must generate and return one."""
+    from app.schemas import UUID4_PATTERN
     monkeypatch.setattr("app.main.transcribe_audio", lambda *a, **kw: "Hello")
     monkeypatch.setattr("app.main.synthesize_speech", AsyncMock(return_value=b""))
 
     resp = _voice_post(client, _webm_bytes())
     assert resp.status_code == 200
-    assert len(resp.json()["session_id"]) > 0
+    new_sid = resp.json()["session_id"]
+    assert UUID4_PATTERN.match(new_sid) is not None
+
+
+# ==============================================================================
+# 8. Shared Verification Lockout in Voice Chat
+# ==============================================================================
+
+def test_voice_chat_verification_lockout_blocks_cancellation(client, temp_db, monkeypatch):
+    """Repeated failed verifications via /voice-chat lock session and block cancel requests."""
+    from app.tools import GENERIC_MISMATCH_MSG
+    import uuid
+
+    sid = str(uuid.uuid4())
+
+    class _MismatchAgent:
+        def handle_message(self, session_id, user_text, interaction_type="text"):
+            return {
+                "reply": f"Verification failed. {GENERIC_MISMATCH_MSG}",
+                "escalated": False,
+                "tool_calls": [],
+                "booking": None,
+                "latency_ms": 1,
+            }
+
+    from app.main import app, get_agent
+    prev_override = app.dependency_overrides.get(get_agent)
+    try:
+        app.dependency_overrides[get_agent] = lambda: _MismatchAgent()
+        monkeypatch.setattr("app.main.transcribe_audio", lambda *a, **kw: "Cancel my appointment")
+        monkeypatch.setattr("app.main.synthesize_speech", AsyncMock(return_value=b""))
+
+        # Trigger 5 failed verification attempts
+        for _ in range(5):
+            r = _voice_post(client, _webm_bytes(), session_id=sid)
+            assert r.status_code == 200
+            assert GENERIC_MISMATCH_MSG in r.json()["reply"]
+
+        # 6th attempt to cancel should be blocked by verification lockout
+        r_locked = _voice_post(client, _webm_bytes(), session_id=sid)
+        assert r_locked.status_code == 200
+        body = r_locked.json()
+        assert body["escalated"] is True
+        assert "Verification is temporarily locked" in body["reply"]
+
+        # Verify security event logged
+        from app.database import get_security_events
+        events = get_security_events(db_path=temp_db)
+        lockout_events = [e for e in events if e["event_type"] == "verification_lockout"]
+        assert len(lockout_events) >= 1
+    finally:
+        if prev_override:
+            app.dependency_overrides[get_agent] = prev_override
+        else:
+            app.dependency_overrides.pop(get_agent, None)

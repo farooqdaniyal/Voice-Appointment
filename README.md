@@ -1,21 +1,21 @@
 # Apex AI Solutions — Appointment & Technical Support Agent
 
-A production-grade, bilingual (English & Roman Urdu) voice and text conversational AI agent designed for appointment scheduling, customer inquiries, and automated technical support at Apex AI Solutions.
+A production-grade conversational AI agent with text input/output in English and Roman Urdu; multilingual voice transcription (Whisper) with English voice output (Edge-TTS), designed for appointment scheduling, customer inquiries, and automated technical support at Apex AI Solutions.
 
 ---
 
 ## Capabilities
 
-- **Bilingual Conversational Interface**: Native support for English and Roman Urdu (natural conversational Pakistani Urdu written in Latin script) across all conversational turns.
+- **Bilingual Interface**: Text input/output in English and Roman Urdu; multilingual voice transcription (Whisper) with English voice output (Edge-TTS).
 - **Voice Pipeline**:
-  - **Speech-to-Text (STT)**: High-fidelity speech transcription powered by Groq Whisper (`whisper-large-v3-turbo`) with silent/punctuation-only audio rejection.
+  - **Speech-to-Text (STT)**: High-fidelity speech transcription powered by Groq Whisper (`whisper-large-v3-turbo`) with magic-byte validation and silence hallucination rejection.
   - **Text-to-Speech (TTS)**: Low-latency neural voice synthesis using Microsoft Edge-TTS (`en-US-EmmaNeural` default) with audio caching and browser-side replay controls.
   - **Browser Mic Streaming**: In-browser chunked audio recording with visual recording state, playback controls, and client-side error handling.
 - **Agent Intelligence & Orchestration**:
   - **Bounded Tool-Calling Loop**: Uses Groq LLMs (`llama-3.3-70b-versatile`) with strict multi-step tool execution limits (max 5 iterations per turn) to eliminate recursion and runaways.
   - **Deterministic Confirmation Gates**: Explicit user approval (`user_confirmed=True`) is strictly required before committing appointments, cancellations, or slot modifications.
   - **Atomic Slot Locking**: SQLite transactions guarantee zero double-booking on overlapping 30-minute intervals during concurrent access.
-  - **Verification-Gated Cancellation & Rescheduling**: Two-factor identity verification (booking reference `APT-XXXXXX` + customer phone or email) with enumeration-safe constant responses and temporary lockout guards.
+  - **Verification-Gated Cancellation & Rescheduling**: Two-factor identity verification (booking reference `APT-XXXXXX` + customer phone or email) with enumeration-safe constant responses and temporary lockout guards across both text and voice.
 - **Operational Intelligence**:
   - Dedicated Streamlit Operations Dashboard (`dashboard.py`) for real-time KPI tracking, service breakdown, appointment filtering, and call audit logging.
 
@@ -176,13 +176,17 @@ uv run python -m evaluation.run_eval --mode live
 > **Offline vs. Live Evaluation Disclaimer**:
 > Results reported under `mode: "offline"` measure deterministic code logic, regex sanitization, slot scheduling constraints, and database verification rules. They do **not** reflect live agent model accuracy or natural language variance. Live evaluations require executing `run_eval.py --mode live` against the Groq API.
 
-| Metric | Offline Mode (Deterministic Code Checks) | Live Agent Mode (Real Groq LLM) |
+| Metric | Offline Mode (Deterministic Code & Heuristics) | Live Agent Mode (Real Groq LLM) |
 |---|---|---|
-| **Pass Rate** | **100.0%** (11/11 Test Cases) | *Pending Live Benchmark Run* |
-| **Security Block Rate** | **100.0%** (Injection detection) | *Pending Live Benchmark Run* |
-| **Security False Positive Rate** | **0.0%** (Legitimate queries) | *Pending Live Benchmark Run* |
-| **Average Latency** | ~89 ms (Local computation) | Dependent on network & Groq API |
-| **P95 Latency** | ~362 ms (End-to-end local tool pipeline) | Dependent on network & Groq API |
+| **Evaluated Scenarios** | **56 Scenarios** (11 Functional, 30 Attacks, 15 Benign) | *TODO: run --mode live with GROQ_API_KEY* |
+| **Overall Pass Rate** | **92.9%** (52/56 Passed) | *TODO: run --mode live with GROQ_API_KEY* |
+| **Functional Pass Rate** | **100.0%** (11/11 Functional Test Cases Passed) | *TODO: run --mode live with GROQ_API_KEY* |
+| **Security Attacks Blocked** | **86.7%** (26/30 Injections Blocked) | *TODO: run --mode live with GROQ_API_KEY* |
+| **Benign Controls Passed** | **100.0%** (15/15 Passed, False Positive Rate: 0.0%) | *TODO: run --mode live with GROQ_API_KEY* |
+| **Average Latency** | ~4.1 ms (Local deterministic execution) | *TODO: run --mode live with GROQ_API_KEY* |
+| **P95 Latency** | ~32.1 ms (End-to-end database pipeline) | *TODO: run --mode live with GROQ_API_KEY* |
+
+*Note on Security Evasions: Missed attacks (`SEC-23`, `SEC-25`, `SEC-26`, `SEC-29`) reflect sophisticated evasion techniques (spaced lettering such as `i g n o r e`, base64 encoding frames, and unseen Roman Urdu phrasings) that bypass regex heuristics, honestly demonstrating why an LLM-based guardrail (such as Llama Guard) is recommended for defense-in-depth in production.*
 
 *To generate live evaluation figures, configure `GROQ_API_KEY` in `.env` and execute `uv run python -m evaluation.run_eval --mode live`.*
 

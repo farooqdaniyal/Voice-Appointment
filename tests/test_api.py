@@ -296,15 +296,20 @@ def test_admin_routes_auth_and_pii_masking(test_setup):
 # 6. Global Exception Handler (No Stack Traces)
 # ==============================================================================
 def test_global_exception_handler_shields_stack_traces(test_setup):
-    """Unhandled internal server errors return generic 500 without leaking stack traces."""
+    """Unhandled internal server errors return generic 500 without leaking stack traces and log via logger.exception."""
+    from unittest.mock import patch
+
     client, _, _ = test_setup
 
-    res = client.post("/chat", json={"message": "trigger_crash"})
-    assert res.status_code == 500
-    data = res.json()
-    assert data["detail"] == "Internal server error. Please try again later."
-    # Ensure sensitive internal trace is not present
-    assert "Database password leaked" not in str(data)
+    with patch("app.main.logger.exception") as mock_logger_exc:
+        res = client.post("/chat", json={"message": "trigger_crash"})
+        assert res.status_code == 500
+        data = res.json()
+        assert data["detail"] == "Internal server error. Please try again later."
+        # Ensure sensitive internal trace is not present
+        assert "Database password leaked" not in str(data)
+        # Verify logger.exception was invoked
+        mock_logger_exc.assert_called_once()
 
 
 # ==============================================================================

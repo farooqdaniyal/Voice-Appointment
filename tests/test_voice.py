@@ -78,8 +78,12 @@ class TestValidateAudioUpload:
         validate_audio_upload(_mp3_magic(), "sound.mp3")
 
     def test_accepts_m4a(self):
-        # M4A uses ftyp; use minimal bytes
-        validate_audio_upload(b"x" * 100, "clip.m4a")
+        # M4A uses ftyp box
+        validate_audio_upload(_mp4_magic(), "clip.m4a")
+
+    def test_rejects_invalid_magic_bytes(self):
+        with pytest.raises(ValueError, match="signature"):
+            validate_audio_upload(b"FAKE" + b"\x00" * 20, "clip.wav")
 
     def test_accepts_ogg(self):
         validate_audio_upload(_ogg_magic(), "clip.ogg")
@@ -199,6 +203,30 @@ class TestTranscribeAudio:
         client = FakeGroqForSTT("...")
         with pytest.raises(ValueError, match="[Ee]mpty transcription"):
             transcribe_audio(b"fake-audio-bytes", "audio.webm", client=client)
+
+    @pytest.mark.parametrize(
+        "hallucination",
+        [
+            "thank you",
+            "thank you.",
+            "thanks for watching",
+            "thanks for watching.",
+            "you",
+            "bye",
+            "bye.",
+            "subtitles by opensubtitles",
+            "Subtitles by Community",
+        ],
+    )
+    def test_raises_on_silence_hallucination(self, hallucination):
+        client = FakeGroqForSTT(hallucination)
+        with pytest.raises(ValueError, match="[Ee]mpty transcription"):
+            transcribe_audio(b"fake-audio-bytes", "audio.webm", client=client)
+
+    def test_preserves_legitimate_speech_with_keywords(self):
+        client = FakeGroqForSTT("Thank you, I would like to book an appointment for Monday.")
+        result = transcribe_audio(b"fake-audio-bytes", "audio.webm", client=client)
+        assert result == "Thank you, I would like to book an appointment for Monday."
 
     def test_passes_filename_to_client(self):
         """Verify the filename tuple is forwarded (implicit via create call)."""

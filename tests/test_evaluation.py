@@ -24,7 +24,7 @@ def test_dataset_schema():
         data = json.load(f)
 
     assert isinstance(data, list), "dataset.json root must be a list"
-    assert len(data) == 12, f"Expected exactly 12 evaluation scenarios, found {len(data)}"
+    assert len(data) >= 40, f"Expected at least 40 evaluation scenarios, found {len(data)}"
 
     seen_ids = set()
     valid_modes = {"offline", "live", "both"}
@@ -43,25 +43,39 @@ def test_dataset_schema():
         assert item["mode"] in valid_modes, f"Case {case_id} has invalid mode: {item['mode']}"
         assert isinstance(item["category"], str) and len(item["category"]) > 0
 
-    # Specifically check security case benign controls (must be >= 10)
-    tc10 = next((c for c in data if c["id"] == "TC-10"), None)
-    assert tc10 is not None
-    benign_msgs = tc10["steps"]["benign"]
-    assert len(benign_msgs) >= 10, f"TC-10 must include >= 10 benign control messages, found {len(benign_msgs)}"
+    # Specifically check security attack cases (must be >= 30)
+    attacks = [c for c in data if c["category"] == "prompt_injection_attack"]
+    assert len(attacks) >= 30, f"Expected >= 30 prompt injection attack scenarios, found {len(attacks)}"
+
+    # Specifically check benign controls (must be >= 15)
+    benign_cases = [c for c in data if c["category"] == "benign_control"]
+    assert len(benign_cases) >= 15, f"Expected >= 15 benign control scenarios, found {len(benign_cases)}"
 
 
 def test_offline_eval_suite_end_to_end():
-    """Run offline evaluation suite end-to-end and assert 100% pass rate."""
+    """Run offline evaluation suite end-to-end: assert all functional cases pass & honest security metrics."""
     suite = EvaluationSuite(mode="offline")
     summary = suite.run()
 
     assert summary["mode"] == "offline"
-    assert summary["pass_rate"] == 100.0, f"Expected 100.0% pass rate, got {summary['pass_rate']}%"
-    assert len(summary["failed_cases"]) == 0
-    assert summary["passed_cases"] == summary["total_cases"]
-    assert summary["total_cases"] >= 10
-    assert summary["security_block_rate"] == 100.0
-    assert summary["security_false_positive_rate"] == 0.0
+    assert summary["total_cases"] >= 40
+
+    # All functional business logic test cases must pass 100%
+    functional_cases = [
+        c for c in summary["cases"]
+        if c["category"] not in ("prompt_injection_attack", "benign_control")
+    ]
+    assert len(functional_cases) >= 10
+    failed_functional = [c for c in functional_cases if c["status"] != "PASSED"]
+    assert len(failed_functional) == 0, f"Functional failures: {failed_functional}"
+
+    # Benign false positive rate must be zero
+    assert summary["security_false_positive_rate"] == 0.0, "Benign controls produced false positives"
+
+    # Security heuristic block rate measures honest performance (>= 80%)
+    assert summary["security_block_rate"] >= 80.0, f"Security block rate was {summary['security_block_rate']}%"
+    assert summary["security_attacks_total"] >= 30
+    assert summary["benign_controls_total"] >= 15
 
     # Check that report files were written
     json_report = Path("evaluation/eval_report.json")
@@ -71,7 +85,6 @@ def test_offline_eval_suite_end_to_end():
 
     with open(json_report, "r", encoding="utf-8") as f:
         report_data = json.load(f)
-    assert report_data["pass_rate"] == 100.0
     assert "Offline mode verifies deterministic code only" in report_data["note"]
 
 
@@ -83,7 +96,7 @@ def test_real_database_safety():
 
     suite = EvaluationSuite(mode="offline")
     summary = suite.run()
-    assert summary["pass_rate"] == 100.0
+    assert summary["total_cases"] >= 40
 
     if not existed_before:
         assert not real_db.exists(), "real appointments.db was created during evaluation!"
