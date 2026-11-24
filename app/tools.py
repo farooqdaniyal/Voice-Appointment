@@ -226,11 +226,16 @@ def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None)
             continue
         available_slots.append(slot)
 
+    weekday_name = date_val.strftime("%A")
+    formatted_date = f"{weekday_name}, {clean_date}"
+
     return {
         "success": True,
-        "message": f"Found {len(available_slots)} available slot(s) for {clean_date}.",
+        "message": f"Found {len(available_slots)} available slot(s) for {formatted_date}.",
         "data": {
             "date": clean_date,
+            "weekday": weekday_name,
+            "formatted_date": formatted_date,
             "available_slots": available_slots,
             "total_available": len(available_slots),
         },
@@ -349,9 +354,12 @@ def book_appointment(
             row_id = cursor.lastrowid
             row = conn.execute("SELECT * FROM appointments WHERE id = ?", (row_id,)).fetchone()
 
+            weekday_name = date_val.strftime("%A")
+            formatted_date = f"{weekday_name}, {clean_date}"
+
             return {
                 "success": True,
-                "message": f"Appointment successfully booked with reference {ref_code}.",
+                "message": f"Appointment successfully booked for {formatted_date} at {clean_slot} with reference {ref_code}.",
                 "data": {
                     "id": row["id"],
                     "reference_code": ref_code,
@@ -360,6 +368,8 @@ def book_appointment(
                     "customer_email_masked": mask_email(row["customer_email"]),
                     "service_type": row["service_type"],
                     "date": row["date"],
+                    "weekday": weekday_name,
+                    "formatted_date": formatted_date,
                     "time_slot": row["time_slot"],
                     "status": row["status"],
                     "rescheduled_from": row["rescheduled_from"],
@@ -367,9 +377,10 @@ def book_appointment(
                 },
             }
     except (sqlite3.IntegrityError, DoubleBookingError):
+        weekday_name = date_val.strftime("%A")
         return {
             "success": False,
-            "message": f"Slot {clean_date} at {clean_slot} is already booked. Please choose another time.",
+            "message": f"Slot {weekday_name}, {clean_date} at {clean_slot} is already booked. Please choose another time.",
             "data": None,
         }
     except Exception as exc:
@@ -566,9 +577,12 @@ def reschedule_appointment(
             new_id = cursor.lastrowid
             new_row = conn.execute("SELECT * FROM appointments WHERE id = ?", (new_id,)).fetchone()
 
+            weekday_name = date_val.strftime("%A")
+            formatted_date = f"{weekday_name}, {clean_new_date}"
+
             return {
                 "success": True,
-                "message": f"Appointment successfully rescheduled to {clean_new_date} at {clean_new_slot}. New reference code: {new_ref}.",
+                "message": f"Appointment successfully rescheduled to {formatted_date} at {clean_new_slot}. New reference code: {new_ref}.",
                 "data": {
                     "previous_reference_code": clean_ref,
                     "new_reference_code": new_ref,
@@ -577,6 +591,8 @@ def reschedule_appointment(
                     "customer_email_masked": mask_email(new_row["customer_email"]),
                     "service_type": new_row["service_type"],
                     "date": new_row["date"],
+                    "weekday": weekday_name,
+                    "formatted_date": formatted_date,
                     "time_slot": new_row["time_slot"],
                     "status": new_row["status"],
                     "rescheduled_from": clean_ref,
@@ -584,9 +600,10 @@ def reschedule_appointment(
                 },
             }
     except (sqlite3.IntegrityError, DoubleBookingError):
+        weekday_name = date_val.strftime("%A")
         return {
             "success": False,
-            "message": f"Target slot {clean_new_date} at {clean_new_slot} is already booked.",
+            "message": f"Target slot {weekday_name}, {clean_new_date} at {clean_new_slot} is already booked.",
             "data": None,
         }
     except Exception as exc:

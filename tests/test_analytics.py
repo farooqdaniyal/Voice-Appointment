@@ -15,12 +15,18 @@ import pytest
 
 from app.analytics import (
     format_time_12h,
+    format_timestamp_pkt,
+    get_blocked_attacks_count,
     get_bookings_by_service,
+    get_bookings_per_day,
     get_channel_breakdown,
+    get_escalation_count,
     get_filtered_appointments,
     get_kpis,
     get_recent_call_logs,
     get_recent_security_events,
+    get_security_event_breakdown,
+    get_total_appointments,
 )
 from app.database import (
     create_appointment,
@@ -180,6 +186,13 @@ def test_missing_database_returns_safe_defaults(tmp_path: Path):
     sec = get_recent_security_events(missing_path)
     assert sec == []
 
+    # New helpers on missing DB
+    assert get_total_appointments(missing_path) == 0
+    assert get_escalation_count(missing_path) == 0
+    assert get_blocked_attacks_count(missing_path) == 0
+    assert get_security_event_breakdown(missing_path) == {}
+    assert get_bookings_per_day(missing_path) == {}
+
 
 # ==============================================================================
 # 2. Empty Database Tables
@@ -207,6 +220,13 @@ def test_empty_database_returns_safe_defaults(empty_db: str):
 
     sec = get_recent_security_events(empty_db)
     assert sec == []
+
+    # New helpers on empty DB
+    assert get_total_appointments(empty_db) == 0
+    assert get_escalation_count(empty_db) == 0
+    assert get_blocked_attacks_count(empty_db) == 0
+    assert get_security_event_breakdown(empty_db) == {}
+    assert get_bookings_per_day(empty_db) == {}
 
 
 # ==============================================================================
@@ -326,3 +346,67 @@ def test_format_time_12h_helper():
     assert format_time_12h("12:00") == "12:00 PM"
     assert format_time_12h("17:30") == "5:30 PM"
     assert format_time_12h("invalid") == "invalid"
+
+
+# ==============================================================================
+# 7. format_timestamp_pkt Helper
+# ==============================================================================
+def test_format_timestamp_pkt_helper():
+    # UTC ISO 8601 string: 10:00 UTC -> 15:00 (3:00 PM) PKT
+    res_iso = format_timestamp_pkt("2026-12-10T10:00:00Z")
+    assert "2026-12-10" in res_iso
+    assert "03:00 PM PKT" in res_iso
+
+    # Standard SQLite string without timezone assumes UTC
+    res_sql = format_timestamp_pkt("2026-12-10 10:00:00")
+    assert "2026-12-10" in res_sql
+    assert "03:00 PM PKT" in res_sql
+
+    # Empty / None handling
+    assert format_timestamp_pkt("") == ""
+    assert format_timestamp_pkt(None) == ""
+
+
+# ==============================================================================
+# 8. New Read-Only Query Helpers on Populated Data
+# ==============================================================================
+def test_new_helpers_populated_db(populated_db: str):
+    # Total appointments: Alice, Bob, Charlie, David = 4
+    total = get_total_appointments(populated_db)
+    assert total == 4
+
+    # Escalations: sess-voice-2 was escalated (escalated=1) = 1
+    escalated = get_escalation_count(populated_db)
+    assert escalated == 1
+
+    # Blocked prompt injection attacks: 1 (sess-sec-1)
+    blocked_attacks = get_blocked_attacks_count(populated_db)
+    assert blocked_attacks == 1
+
+    # Security event breakdown: {"prompt_injection": 1, "rate_limited": 1}
+    breakdown = get_security_event_breakdown(populated_db)
+    assert breakdown.get("prompt_injection") == 1
+    assert breakdown.get("rate_limited") == 1
+
+    # Bookings per day: 2026-12-10: 2, 2026-12-11: 1, 2026-12-12: 1
+    per_day = get_bookings_per_day(populated_db)
+    assert per_day["2026-12-10"] == 2
+    assert per_day["2026-12-11"] == 1
+    assert per_day["2026-12-12"] == 1
+
+
+# ==============================================================================
+# 9. Table Queries PKT Timestamps and Limit
+# ==============================================================================
+def test_table_queries_pkt_and_limit(populated_db: str):
+    apts = get_filtered_appointments(populated_db, limit=2)
+    assert len(apts) <= 2
+    assert all("PKT" in a["created_at"] for a in apts)
+
+    logs = get_recent_call_logs(populated_db, limit=2)
+    assert len(logs) <= 2
+    assert all("PKT" in l["created_at"] for l in logs)
+
+    sec = get_recent_security_events(populated_db, limit=2)
+    assert len(sec) <= 2
+    assert all("PKT" in s["created_at"] for s in sec)

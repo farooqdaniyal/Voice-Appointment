@@ -15,10 +15,11 @@ Tests:
 
 import json
 from pathlib import Path
+import re
 from typing import Any, List, Optional
 import pytest
 
-from app.agent import Agent, mask_pii_in_text
+from app.agent import Agent, _deduplicate_reply, mask_pii_in_text, run_agent
 from app.database import get_db, init_db
 
 
@@ -560,3 +561,288 @@ def test_booking_validates_at_tool_layer_even_if_check_slots_skipped(temp_db):
     )
     assert result_bad["escalated"] is False
     assert result_bad["reply"] != ""
+
+
+# ==============================================================================
+# Repetition Deterrence & Deduplication Tests
+# ==============================================================================
+def test_deduplicate_reply_collapses_20_sentence_repetitive_loop():
+    """
+    If the LLM generates a 20-sentence repetitive loop asking for the appointment date,
+    _deduplicate_reply collapses it into a concise 1-2 sentence follow-up.
+    """
+    loop_sentences = [
+        "Please let me know which date you would like to book your appointment for Custom AI Solutions.",
+        "Please share the date you would like.",
+        "Which date works best for you?",
+        "Let me know which date you prefer.",
+        "Could you please provide the date for your booking?",
+        "What date would you like?",
+        "Please let us know the date.",
+        "Share the date with us.",
+        "What date works for you?",
+        "When would you like to come in?",
+        "Please tell me the date.",
+        "Which day works for you?",
+        "Let me know what day suits you.",
+        "Please share your preferred date.",
+        "What day is best?",
+        "Give me the date you prefer.",
+        "Which date do you prefer?",
+        "Please select a date.",
+        "What date should I book for you?",
+        "Let us know your preferred date.",
+    ]
+    raw_reply = " ".join(loop_sentences)
+    cleaned = _deduplicate_reply(raw_reply)
+
+    # Must collapse to 1 or 2 concise sentences
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    assert 1 <= len(sentences) <= 2
+    assert "Custom AI Solutions" in cleaned
+    assert "date" in cleaned.lower()
+
+
+def test_deduplicate_reply_preserves_multiline_slot_listings():
+    """
+    Structured outputs like multi-line slot lists must NOT be collapsed or truncated.
+    """
+    slot_list = (
+        "Here are the available slots for 2026-12-10:\n"
+        "- 10:00 AM\n"
+        "- 10:30 AM\n"
+        "- 11:00 AM\n"
+        "- 11:30 AM\n"
+        "- 12:00 PM\n"
+        "- 14:00 PM\n"
+        "Please let me know which time works best for you."
+    )
+    cleaned = _deduplicate_reply(slot_list)
+
+    assert "- 10:00 AM" in cleaned
+    assert "- 10:30 AM" in cleaned
+    assert "- 11:00 AM" in cleaned
+    assert "- 11:30 AM" in cleaned
+    assert "- 12:00 PM" in cleaned
+    assert "- 14:00 PM" in cleaned
+    assert "Please let me know which time works best for you." in cleaned
+    assert len(cleaned.splitlines()) == len(slot_list.splitlines())
+
+
+def test_deduplicate_reply_preserves_booking_confirmation_details():
+    """
+    Confirmation summaries and reference codes (APT-XXXXXX) must remain intact.
+    """
+    confirmation_text = (
+        "Your appointment for Custom AI Solutions on 2026-12-10 at 10:00 AM has been confirmed. "
+        "Your reference code is APT-7F89C2. Please keep this code for future reference."
+    )
+    cleaned = _deduplicate_reply(confirmation_text)
+
+    assert "APT-7F89C2" in cleaned
+    assert "Custom AI Solutions" in cleaned
+    assert "2026-12-10" in cleaned
+    assert "10:00 AM" in cleaned
+    assert "Please keep this code" in cleaned
+
+
+def test_agent_handle_message_and_run_agent_deduplicate_repetitive_reply(temp_db):
+    """
+    Full agent turn collapses a repetitive 20-sentence reply from LLM down to 1-2 sentences,
+    saving the clean deduplicated text into session history and call_logs.
+    """
+    repetitive_content = " ".join([
+        "I would be glad to help you book an appointment for Custom AI Solutions.",
+        "Please let me know which date you would like.",
+        "Please share the date you would like.",
+        "Which date works best for you?",
+        "Let me know which date you prefer.",
+        "Could you please provide the date for your booking?",
+        "What date would you like?",
+        "Please let us know the date.",
+        "Share the date with us.",
+        "What date works for you?",
+        "When would you like to come in?",
+        "Please tell me the date.",
+        "Which day works for you?",
+        "Let me know what day suits you.",
+        "Please share your preferred date.",
+        "What day is best?",
+        "Give me the date you prefer.",
+        "Which date do you prefer?",
+        "Please select a date.",
+        "What date should I book for you?",
+    ])
+
+    client = FakeGroqClient([
+        FakeCompletionResponse(content=repetitive_content)
+    ])
+    agent = Agent(client=client)
+
+    result = run_agent(
+        user_text="I want to book an appointment for Custom AI Solutions",
+        session_id="session-rep-loop-01",
+        agent=agent,
+    )
+
+    reply = result["reply"]
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", reply) if s.strip()]
+    assert 1 <= len(sentences) <= 2
+    assert "Custom AI Solutions" in reply
+    assert "date" in reply.lower()
+
+    # Session history must store deduplicated content
+    session_messages = agent.sessions["session-rep-loop-01"]["messages"]
+    assistant_msg = [m for m in session_messages if m["role"] == "assistant"][-1]
+    assert assistant_msg["content"] == reply
+
+    # Call log transcript must contain deduplicated content
+    with get_db(db_path=temp_db) as conn:
+        row = conn.execute(
+            "SELECT transcript FROM call_logs WHERE session_id='session-rep-loop-01'"
+        ).fetchone()
+        assert row is not None
+        assert reply in row[0]
+
+
+def test_agent_passes_max_tokens_and_frequency_penalty_to_groq(temp_db):
+    """
+    Agent includes max_tokens=400 and frequency_penalty=0.4 in LLM generation calls.
+    """
+    client = FakeGroqClient([
+        FakeCompletionResponse(content="Hello! How can I assist you with our AI services today?")
+    ])
+    agent = Agent(client=client)
+
+    agent.handle_message(
+        session_id="session-params-check",
+        user_text="Hi",
+    )
+
+    assert len(client.recorded_calls) >= 1
+    call_kwargs = client.recorded_calls[0]
+    assert call_kwargs.get("max_tokens") == 400
+    assert call_kwargs.get("frequency_penalty") == 0.4
+
+
+def test_deduplicate_reply_collapses_multi_question_and_strips_placeholders():
+    """
+    Multi-question bundling with placeholder text (e.g. ******* (you'll provide))
+    must strip the placeholder sentence and collapse to only the first valid question.
+    """
+    hallucinated_multi_q = (
+        "Certainly! I would be glad to help you book an appointment for Custom AI Solutions. "
+        "Could you please share your phone number? "
+        "Also, what is your email address? "
+        "And your name is ******* (you'll provide). "
+        "Would you like to confirm the booking for Custom AI Solutions on Wednesday, 2026-11-25 at 10:00 AM?"
+    )
+    cleaned = _deduplicate_reply(hallucinated_multi_q)
+
+    # Must contain acknowledgment and only the first question (phone number)
+    assert "Certainly! I would be glad to help you book an appointment for Custom AI Solutions." in cleaned
+    assert "Could you please share your phone number?" in cleaned
+
+    # Must strip placeholders
+    assert "******" not in cleaned
+    assert "you'll provide" not in cleaned
+
+    # Must NOT include the bundled subsequent questions
+    assert "email address" not in cleaned
+    assert "Would you like to confirm" not in cleaned
+
+
+def test_deduplicate_reply_cleans_ellipsis_garbage_and_duplicate_confirmation():
+    """
+    Confirmation reply containing fragmented filler ('Let's let … … …') and
+    duplicate APT-XXXXXX confirmation sentences collapses cleanly to one confirmation.
+    """
+    garbage_confirmation = (
+        "Let's let … … … Your appointment for Custom AI Solutions on Wednesday, 2026-11-25 at 10:00 AM has been confirmed. "
+        "Your reference code is APT-7F89C2. "
+        "Your appointment for Custom AI Solutions on Wednesday, 2026-11-25 at 10:00 AM is confirmed with reference code APT-7F89C2. "
+        "Please save this code for your reference."
+    )
+    cleaned = _deduplicate_reply(garbage_confirmation)
+
+    # Ellipsis garbage must be stripped
+    assert "Let's let" not in cleaned
+    assert "…" not in cleaned
+
+    # Reference code must appear cleanly ONCE
+    assert cleaned.count("APT-7F89C2") == 1
+    assert "Custom AI Solutions" in cleaned
+    assert "Wednesday, 2026-11-25" in cleaned
+    assert "10:00 AM" in cleaned
+    assert "Please save this code for your reference." in cleaned
+
+
+def test_tools_return_exact_weekday_name_for_dates(temp_db):
+    """
+    check_available_slots, book_appointment, and reschedule_appointment return the exact
+    Python-computed weekday name (Wednesday for 2026-11-25).
+    """
+    from app.tools import book_appointment, check_available_slots, reschedule_appointment
+
+    test_date = "2026-11-25"  # A Wednesday
+
+    # 1. check_available_slots
+    slots_res = check_available_slots(test_date, db_path=temp_db)
+    assert slots_res["success"] is True
+    assert slots_res["data"]["weekday"] == "Wednesday"
+    assert "Wednesday, 2026-11-25" in slots_res["message"]
+
+    # 2. book_appointment
+    book_res = book_appointment(
+        customer_name="Alice Smith",
+        customer_phone="03001234567",
+        customer_email="alice@example.com",
+        service_type="Custom AI Solutions",
+        date=test_date,
+        time_slot="10:00",
+        db_path=temp_db,
+    )
+    assert book_res["success"] is True
+    assert book_res["data"]["weekday"] == "Wednesday"
+    assert "Wednesday, 2026-11-25" in book_res["message"]
+    ref_code = book_res["data"]["reference_code"]
+
+    # 3. reschedule_appointment (reschedule to 2026-11-26, which is a Thursday)
+    resched_res = reschedule_appointment(
+        reference_code=ref_code,
+        verification_contact="03001234567",
+        new_date="2026-11-26",
+        new_time_slot="11:00",
+        db_path=temp_db,
+    )
+    assert resched_res["success"] is True
+    assert resched_res["data"]["weekday"] == "Thursday"
+    assert "Thursday, 2026-11-26" in resched_res["message"]
+
+
+def test_deduplicate_reply_handles_missing_space_after_punctuation_and_single_question():
+    """
+    When the LLM concatenates sentences without a space after punctuation
+    (e.g. 'address.Which service...Sure, let me know...Whenever you're ready...')
+    _deduplicate_reply must:
+    1. Re-split correctly by inserting the missing space.
+    2. Keep at most one acknowledgment sentence + the first question.
+    3. Drop all trailing filler sentences ('Sure, please let me know', 'Whenever you're ready').
+    """
+    # Simulates LLM output with missing spaces, bundled questions, and trailing filler
+    malformed = (
+        "Got it. Please provide your email address.Which service are you interested in?"
+        "Sure, please let me know the date.Whenever you're ready, just share the details."
+    )
+    cleaned = _deduplicate_reply(malformed)
+
+    # Must contain the first real question
+    assert "email address" in cleaned or "Please provide your email address" in cleaned
+
+    # Must NOT contain trailing filler or bundled subsequent questions
+    assert "Whenever you're ready" not in cleaned
+    assert "Sure, please let me know the date" not in cleaned
+
+    # Must be a single concise response (at most 2 sentences)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
+    assert 1 <= len(sentences) <= 2

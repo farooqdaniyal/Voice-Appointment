@@ -15,13 +15,14 @@ Features:
 """
 
 import copy
+import difflib
 import json
 import os
 import re
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from dotenv import load_dotenv
 
@@ -56,6 +57,267 @@ def mask_pii_in_text(text: str) -> str:
     masked = EMAIL_REGEX.sub(lambda m: mask_email(m.group(0)), text)
     masked = PHONE_REGEX.sub(lambda m: mask_phone(m.group(0)), masked)
     return masked
+
+
+# ==============================================================================
+# Deterministic Reply Deduplication Guardrail
+# ==============================================================================
+PROMPT_INTENT_PATTERNS = {
+    "date": [
+        re.compile(r"\b(?:date|day|tarikh|din)\b", re.IGNORECASE),
+        re.compile(r"\bwhen\s+would\s+you\s+like\b", re.IGNORECASE),
+        re.compile(r"\bwhat\s+(?:day|date)\b", re.IGNORECASE),
+        re.compile(r"\bwhich\s+(?:day|date)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:select|choose|pick|provide|share|tell|give|let\s+(?:me|us)\s+know)\b.*?\b(?:date|day|tarikh|din)\b",
+            re.IGNORECASE,
+        ),
+    ],
+    "time": [
+        re.compile(r"\b(?:time|slot|slots|timing|timings|waqt)\b", re.IGNORECASE),
+        re.compile(r"\bwhat\s+time\b", re.IGNORECASE),
+        re.compile(r"\bwhich\s+time\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:select|choose|pick|provide|share|tell|give|let\s+(?:me|us)\s+know)\b.*?\b(?:time|slot|slots|timing|waqt)\b",
+            re.IGNORECASE,
+        ),
+    ],
+    "phone": [
+        re.compile(r"\b(?:phone|number|contact|mobile|raabta)\b", re.IGNORECASE),
+    ],
+    "email": [
+        re.compile(r"\b(?:email|e-mail)\b", re.IGNORECASE),
+    ],
+    "name": [
+        re.compile(r"\b(?:name|naam|full name)\b", re.IGNORECASE),
+    ],
+}
+
+REQUEST_VERBS = re.compile(
+    r"\b(?:which|what|when|where|prefer|choose|pick|provide|share|give|tell|let\s+(?:me|us)\s+know|send|works?|suits?|like|want|select|book|schedule)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_structured_output(text: str) -> bool:
+    """Detect if output contains structured data (slots, reference code, confirmation table)."""
+    if re.search(r"\bAPT-[A-Z0-9]{4,}\b", text, re.IGNORECASE):
+        return True
+    times = re.findall(r"\b\d{1,2}:\d{2}(?:\s*(?:AM|PM|am|pm))?\b", text)
+    if len(times) >= 3:
+        return True
+    fields = re.findall(r"(?:name|service|date|time|phone|email|reference)\s*:", text, re.IGNORECASE)
+    if len(fields) >= 2:
+        return True
+    return False
+
+
+def _extract_intent_categories(s: str) -> Set[str]:
+    """Identify which required detail/entity is being requested in a sentence."""
+    categories: Set[str] = set()
+    is_question_or_req = bool(REQUEST_VERBS.search(s) or "?" in s)
+    if not is_question_or_req:
+        return categories
+
+    for cat, pats in PROMPT_INTENT_PATTERNS.items():
+        for pat in pats:
+            if pat.search(s):
+                categories.add(cat)
+                break
+    return categories
+
+
+def _are_sentences_similar(s1: str, s2: str) -> bool:
+    """Check if s2 is a duplicate or near-duplicate rephrasing of s1."""
+    c1 = re.sub(r"[^\w\s]", "", s1).strip().lower()
+    c2 = re.sub(r"[^\w\s]", "", s2).strip().lower()
+    if not c1 or not c2:
+        return False
+    if c1 == c2:
+        return True
+
+    # Critical guard: never treat lines with different times, dates, or reference codes as duplicates
+    t1 = set(re.findall(r"\b\d{1,2}:\d{2}\b", s1))
+    t2 = set(re.findall(r"\b\d{1,2}:\d{2}\b", s2))
+    if t1 and t2 and t1 != t2:
+        return False
+
+    d1 = set(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", s1))
+    d2 = set(re.findall(r"\b\d{4}-\d{2}-\d{2}\b", s2))
+    if d1 and d2 and d1 != d2:
+        return False
+
+    apt1 = set(re.findall(r"\bAPT-[A-Z0-9]+\b", s1, re.IGNORECASE))
+    apt2 = set(re.findall(r"\bAPT-[A-Z0-9]+\b", s2, re.IGNORECASE))
+    if apt1 and apt2 and apt1 != apt2:
+        return False
+
+    # Substring of non-trivial length
+    if len(c1) > 15 and (c1 in c2 or c2 in c1):
+        return True
+
+    # difflib SequenceMatcher similarity > 0.75
+    ratio = difflib.SequenceMatcher(None, c1, c2).ratio()
+    if ratio > 0.75:
+        return True
+
+    # Token overlap (Jaccard similarity > 0.65)
+    w1 = set(c1.split())
+    w2 = set(c2.split())
+    if w1 and w2:
+        jaccard = len(w1 & w2) / len(w1 | w2)
+        if jaccard > 0.65:
+            return True
+
+    # Shared entity intent request (both asking for same entity, e.g. date)
+    cat1 = _extract_intent_categories(s1)
+    cat2 = _extract_intent_categories(s2)
+    if cat1 and cat2 and (cat1 & cat2):
+        return True
+
+    return False
+
+
+PLACEHOLDER_REGEX = re.compile(
+    r"(?:\*{3,}|\([^\)]*(?:you'll provide|to be provided|tbd|provide later)[^\)]*\)|\[(?:your\s+[^\]]+|tbd|placeholder)\])",
+    re.IGNORECASE,
+)
+
+
+def _clean_artifacts(text: str) -> str:
+    """Clean repeated ellipsis/dot artifacts and fragmented filler words."""
+    t = re.sub(
+        r"\b(?:let'?s\s+let|let\s+us\s+let)\b\s*(?:(?:\.\.\.|\u2026|\.)\s*)*",
+        "",
+        text,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(r"(?:(?:\.\.\.|\u2026|\.{2,})\s*)+", " ", t)
+    t = re.sub(r"^[.,!?:;\s]+", "", t)
+    t = re.sub(r"\s+([.,!?])", r"\1", t)
+    t = re.sub(r"\s{2,}", " ", t).strip()
+    return t
+
+
+def _deduplicate_reply(text: str) -> str:
+    """
+    Post-process LLM response to eliminate repetition loops and formatting bugs:
+    - Cleans repeated ellipsis artifacts and fragmented filler words.
+    - Strips sentences containing placeholder text (e.g. '*******', '(you'll provide)').
+    - Deduplicates repeated confirmation sentences and APT-XXXXXX reference codes.
+    - Limits conversational follow-up questions to ONLY the first valid question.
+    - Preserves structured outputs (multi-line slot lists, booking confirmations).
+    """
+    if not text or not text.strip():
+        return text
+
+    # Step 1: Clean repeated ellipsis / dot artifacts and filler
+    text = _clean_artifacts(text)
+    if not text:
+        return ""
+
+    # Step 2: Insert space after sentence-ending punctuation when immediately followed
+    # by an uppercase letter or digit (e.g. "address.Which" -> "address. Which")
+    text = re.sub(r"([.!?])([A-Z\u0600-\u06FF])", r"\1 \2", text)
+
+    is_struct = _is_structured_output(text)
+    has_newlines = "\n" in text
+    has_apt_code = bool(re.search(r"\bAPT-[A-Z0-9]{4,}\b", text, re.IGNORECASE))
+
+    if has_newlines:
+        raw_units: List[str] = []
+        for line in text.split("\n"):
+            line_str = line.strip()
+            if not line_str:
+                continue
+            if re.match(r"^[-*•\d+.]\s+", line_str) or ":" in line_str:
+                raw_units.append(line_str)
+            else:
+                parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", line_str) if p.strip()]
+                raw_units.extend(parts if parts else [line_str])
+    else:
+        raw_units = [p.strip() for p in re.split(r"(?<=[.!?])\s+", text.strip()) if p.strip()]
+
+    kept_units: List[str] = []
+    seen_categories: Set[str] = set()
+    seen_apt_codes: Set[str] = set()
+    has_confirmed_summary = False
+    has_asked_question = False
+
+    for unit in raw_units:
+        # 1. Strip / discard sentences containing placeholder patterns
+        if PLACEHOLDER_REGEX.search(unit):
+            continue
+
+        # 2. Check for duplicate APT reference code or repeat confirmation sentence
+        if has_apt_code:
+            unit_apt_codes = set(re.findall(r"\bAPT-[A-Z0-9]+\b", unit, re.IGNORECASE))
+            if unit_apt_codes and (unit_apt_codes & seen_apt_codes):
+                continue
+            unit_is_confirm = bool(
+                re.search(r"\b(?:confirm|confirmed|booked)\b", unit, re.IGNORECASE)
+                and re.search(r"\b\d{4}-\d{2}-\d{2}\b", unit)
+                and re.search(r"\b\d{1,2}:\d{2}\b", unit)
+            )
+            if unit_is_confirm:
+                if has_confirmed_summary:
+                    continue
+                has_confirmed_summary = True
+
+        # 3. Check for similarity against already kept units
+        duplicate = False
+        for kept in kept_units:
+            if _are_sentences_similar(kept, unit):
+                duplicate = True
+                break
+        if duplicate:
+            continue
+
+        # 4. Check entity request duplication
+        cats = _extract_intent_categories(unit)
+        if cats and (cats & seen_categories):
+            continue
+
+        # 5. Question limit: keep ONLY the first valid question sentence.
+        # On non-structured (conversational) turns, break immediately after the
+        # first question so trailing sentences like "Whenever you're ready..."
+        # are never bundled into the same bubble.
+        is_question = bool("?" in unit or (cats and REQUEST_VERBS.search(unit)))
+        if is_question:
+            if has_asked_question:
+                continue
+            has_asked_question = True
+            kept_units.append(unit)
+            seen_categories.update(cats)
+            if unit_apt_codes := re.findall(r"\bAPT-[A-Z0-9]+\b", unit, re.IGNORECASE):
+                seen_apt_codes.update(c.upper() for c in unit_apt_codes)
+            # Always break after the first question on conversational turns;
+            # for structured outputs (slot lists) continue processing list items.
+            if not is_struct:
+                break
+            continue
+
+        # Non-question statement: keep it, but check trailing-after-question drop
+        if has_asked_question and not is_struct:
+            # Drop any trailing statement after the first question on conversational turns
+            continue
+
+        kept_units.append(unit)
+        seen_categories.update(cats)
+        if unit_apt_codes := re.findall(r"\bAPT-[A-Z0-9]+\b", unit, re.IGNORECASE):
+            seen_apt_codes.update(c.upper() for c in unit_apt_codes)
+
+        # Cap conversational replies at 3 units
+        if not is_struct and len(kept_units) >= 3:
+            break
+
+    if not kept_units:
+        return text
+
+    if has_newlines and is_struct:
+        return "\n".join(kept_units)
+    else:
+        return " ".join(kept_units)
 
 
 # ==============================================================================
@@ -141,14 +403,17 @@ RULES & BEHAVIOR:
 1. MANDATORY SLOT CHECK (CRITICAL):
    - As soon as the user mentions ANY date or time — including natural language like "tomorrow", "kal", "parson", "next Monday", "20 November", or any weekday name — you MUST immediately call check_available_slots for that resolved date before saying ANYTHING about availability.
    - You are FORBIDDEN from claiming any slot is available or unavailable unless check_available_slots has actually returned data in the current turn.
-   - NEVER ask the user to provide a date in YYYY-MM-DD format. Accept any natural English or Roman Urdu date expression, resolve it internally to YYYY-MM-DD using today's date ({today_str}), then repeat the resolved date to the user (e.g. "That's Thursday, 20 November 2026, let me check slots for you...").
+   - NEVER guess or calculate the day of the week yourself! Always rely strictly on the Python-computed weekday name returned by check_available_slots, book_appointment, or reschedule_appointment (e.g., 'Wednesday, 2026-11-25'). For reference, today is {weekday_str}, {today_str} PKT.
+   - NEVER ask the user to provide a date in YYYY-MM-DD format. Accept any natural English or Roman Urdu date expression, resolve it internally to YYYY-MM-DD using today's date ({today_str}), then repeat the resolved date with its weekday to the user.
 
 2. TIME DISPLAY FORMAT:
    - Always present times to the user in 12-hour format with AM/PM (e.g. "10:00 AM", "2:30 PM", "5:30 PM").
    - When calling tools internally, always use 24-hour HH:MM format (e.g. "10:00", "14:30", "17:30").
 
 3. VOICE-FRIENDLY STYLE:
-   - Keep answers short, direct, polite, and natural.
+   - Keep answers concise: 1 to 3 short sentences maximum. Be direct, polite, and natural.
+   - Ask for at most ONE missing piece of information per turn (or at most phone + email together). NEVER bundle multiple questions asking for different details into one message.
+   - Ask for missing details ONCE. Never repeat, loop, or rephrase the same question multiple times within a single reply.
    - Absolutely NO markdown formatting: no bold (**), no italics (*), no headers (#).
    - Absolutely NO bullet points, NO numbered lists, and NO emojis.
    - Speak naturally so text-to-speech sounds fluent.
@@ -159,12 +424,13 @@ RULES & BEHAVIOR:
 
 5. COLLECTING DETAILS:
    - For booking, collect missing details one at a time: customer name, phone number, email address, service type, appointment date, and time slot.
-   - Explicitly FORBID outputting placeholder text such as "[your number]", "[your email]", or "[TBD]".
-   - When the user mentions relative dates like "today", "tomorrow", "kal", "parson", or "next Monday", resolve them to YYYY-MM-DD using today's date ({today_str}) and state the resolved date clearly to the user.
+   - Ask for at most ONE missing detail per turn (or at most phone + email together).
+   - NEVER generate a confirmation summary or write placeholder text such as '*******', '(you\'ll provide)', '(to be provided)', '[your number]', or '[your email]' before the customer has actually provided their name, phone, and email.
+   - When the user mentions relative dates like "today", "tomorrow", "kal", "parson", or "next Monday", resolve them to YYYY-MM-DD using today's date ({today_str}) and state the resolved date and weekday clearly to the user.
 
 6. CONFIRMATION GATE:
    - You must ONLY present the final booking confirmation summary after the user has actually provided ALL required fields: full name, service type, date, time, valid phone number (7–15 digits), and email address. Never use placeholders or assume missing details.
-   - Before executing book_appointment, cancel_appointment, or reschedule_appointment, you MUST state a clear summary of all details (service, date, time slot, and name) and ask the user to confirm.
+   - Before executing book_appointment, cancel_appointment, or reschedule_appointment, you MUST state a clear summary of all details (service, weekday, date, time slot, and name) and ask the user to confirm.
    - Pass user_confirmed=true ONLY when the user has explicitly confirmed (e.g. "yes", "confirmed", "theek hai", "haan").
    - If user_confirmed=false or missing, the system will reject the tool call.
 
@@ -292,15 +558,38 @@ class Agent:
     # LLM Call with Retry
     # --------------------------------------------------------------------------
     def _call_groq_with_retry(self, messages: List[Dict[str, Any]]) -> Any:
-        """Call Groq API with 1 retry on error after 0.2s backoff."""
+        """Call Groq API with 1 retry on error after 0.2s backoff, with repetition deterrence and max_tokens limit."""
         for attempt in range(2):
             try:
-                return self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    tools=self.tools,
-                    temperature=0.2,
-                )
+                try:
+                    return self.client.chat.completions.create(
+                        model=self.model,
+                        messages=messages,
+                        tools=self.tools,
+                        temperature=0.2,
+                        max_tokens=400,
+                        frequency_penalty=0.4,
+                    )
+                except TypeError:
+                    # Provider/SDK or test mock does not support frequency_penalty
+                    return self.client.chat.completions.create(
+                        model=self.model,
+                        messages=messages,
+                        tools=self.tools,
+                        temperature=0.2,
+                        max_tokens=400,
+                    )
+                except Exception as param_err:
+                    err_msg = str(param_err).lower()
+                    if "frequency_penalty" in err_msg or "unsupported" in err_msg or "extra fields" in err_msg:
+                        return self.client.chat.completions.create(
+                            model=self.model,
+                            messages=messages,
+                            tools=self.tools,
+                            temperature=0.2,
+                            max_tokens=400,
+                        )
+                    raise param_err
             except Exception as exc:
                 if attempt == 0:
                     time.sleep(0.2)
@@ -406,7 +695,9 @@ class Agent:
                         })
                 else:
                     # Model produced final text reply
-                    final_reply = message.content or ""
+                    raw_reply = message.content or ""
+                    final_reply = _deduplicate_reply(raw_reply)
+                    assistant_record["content"] = final_reply
                     turn_messages.append(assistant_record)
                     break
 
@@ -419,6 +710,9 @@ class Agent:
             turn_escalated = True
             escalation_reason = f"Agent internal error: {str(unhandled_err)}"
             final_reply = "I'm having trouble right now, our team will contact you"
+
+        # Ensure final_reply is deduplicated before persistence and return
+        final_reply = _deduplicate_reply(final_reply)
 
         # Update conversation session memory (without system prompt)
         history_to_save = [m for m in turn_messages if m.get("role") != "system"]
@@ -453,3 +747,18 @@ class Agent:
             "latency_ms": latency_ms,
             "booking": booking_data,
         }
+
+
+def run_agent(
+    user_text: str,
+    session_id: str = "default-session",
+    agent: Optional[Agent] = None,
+    interaction_type: str = "text",
+) -> Dict[str, Any]:
+    """Convenience helper to run the Agent on a user message."""
+    active_agent = agent or Agent()
+    return active_agent.handle_message(
+        session_id=session_id,
+        user_text=user_text,
+        interaction_type=interaction_type,
+    )

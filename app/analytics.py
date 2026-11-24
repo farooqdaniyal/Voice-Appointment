@@ -12,9 +12,10 @@ Features:
 import os
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+from zoneinfo import ZoneInfo
 
 from app.tools import VALID_SERVICES, mask_email, mask_phone
 
@@ -49,6 +50,25 @@ def format_time_12h(time_str: str) -> str:
         return f"{h12}:{minute:02d} {suffix}"
     except Exception:
         return str(time_str)
+
+
+def format_timestamp_pkt(ts_str: Optional[str]) -> str:
+    """Convert UTC ISO timestamp or SQLite datetime string to PKT (Asia/Karachi) formatted string."""
+    if not ts_str:
+        return ""
+    try:
+        clean_ts = str(ts_str).strip()
+        if clean_ts.endswith("Z"):
+            dt = datetime.fromisoformat(clean_ts.replace("Z", "+00:00"))
+        elif "+" in clean_ts or (len(clean_ts) > 19 and "-" in clean_ts[10:]):
+            dt = datetime.fromisoformat(clean_ts)
+        else:
+            # Assume UTC
+            dt = datetime.fromisoformat(clean_ts).replace(tzinfo=timezone.utc)
+        dt_pkt = dt.astimezone(ZoneInfo("Asia/Karachi"))
+        return dt_pkt.strftime("%Y-%m-%d %I:%M %p PKT")
+    except Exception:
+        return str(ts_str)
 
 
 def _get_ro_connection(db_path: Union[str, Path]) -> Optional[sqlite3.Connection]:
@@ -219,11 +239,109 @@ def get_channel_breakdown(db_path: Union[str, Path]) -> Dict[str, int]:
         conn.close()
 
 
+def get_total_appointments(db_path: Union[str, Path]) -> int:
+    """Return total count of appointments recorded in the database."""
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return 0
+    try:
+        with conn:
+            row = conn.execute("SELECT COUNT(*) as c FROM appointments").fetchone()
+            return int(row["c"]) if row else 0
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
+def get_escalation_count(db_path: Union[str, Path]) -> int:
+    """Return count of interactions escalated to human support (escalated = 1)."""
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return 0
+    try:
+        with conn:
+            row = conn.execute("SELECT COUNT(*) as c FROM call_logs WHERE escalated = 1").fetchone()
+            return int(row["c"]) if row else 0
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
+def get_blocked_attacks_count(db_path: Union[str, Path]) -> int:
+    """Return count of security events with event_type = 'prompt_injection'."""
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return 0
+    try:
+        with conn:
+            row = conn.execute(
+                "SELECT COUNT(*) as c FROM security_events WHERE event_type = 'prompt_injection'"
+            ).fetchone()
+            return int(row["c"]) if row else 0
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
+def get_security_event_breakdown(db_path: Union[str, Path]) -> Dict[str, int]:
+    """Return count of security events grouped per event_type."""
+    result: Dict[str, int] = {}
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return result
+    try:
+        with conn:
+            rows = conn.execute(
+                """
+                SELECT event_type, COUNT(*) as c 
+                FROM security_events 
+                GROUP BY event_type 
+                ORDER BY c DESC
+                """
+            ).fetchall()
+            for r in rows:
+                result[str(r["event_type"])] = int(r["c"])
+            return result
+    except Exception:
+        return result
+    finally:
+        conn.close()
+
+
+def get_bookings_per_day(db_path: Union[str, Path]) -> Dict[str, int]:
+    """Return appointment booking counts grouped by date (YYYY-MM-DD -> count)."""
+    result: Dict[str, int] = {}
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return result
+    try:
+        with conn:
+            rows = conn.execute(
+                """
+                SELECT date, COUNT(*) as c 
+                FROM appointments 
+                GROUP BY date 
+                ORDER BY date ASC
+                """
+            ).fetchall()
+            for r in rows:
+                result[str(r["date"])] = int(r["c"])
+            return result
+    except Exception:
+        return result
+    finally:
+        conn.close()
+
+
 def get_filtered_appointments(
     db_path: Union[str, Path],
     status: str = "all",
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    limit: int = 200,
 ) -> List[Dict[str, Any]]:
     """
     Retrieve appointments matching status and date filters.
@@ -235,7 +353,9 @@ def get_filtered_appointments(
 
     Guarantees:
     - time_slot is converted to 12-hour AM/PM format.
+    - created_at is converted to Asia/Karachi (PKT).
     - customer_phone and customer_email are masked (never returned raw).
+    - Results capped at limit (default 200).
     """
     conn = _get_ro_connection(db_path)
     if conn is None:
@@ -261,7 +381,8 @@ def get_filtered_appointments(
             query += " AND date <= ?"
             params.append(str(end_date).strip())
 
-        query += " ORDER BY date DESC, time_slot DESC"
+        query += " ORDER BY date DESC, time_slot DESC LIMIT ?"
+        params.append(int(limit))
 
         with conn:
             rows = conn.execute(query, params).fetchall()
@@ -273,6 +394,10 @@ def get_filtered_appointments(
                 formatted_time = format_time_12h(raw_time)
                 item["time_slot"] = formatted_time
                 item["time_slot_12h"] = formatted_time
+
+                # Convert UTC timestamp to PKT
+                item["created_at_pkt"] = format_timestamp_pkt(item.get("created_at"))
+                item["created_at"] = format_timestamp_pkt(item.get("created_at"))
 
                 # Mask contact PII strictly
                 item["customer_phone"] = mask_phone(item.get("customer_phone", ""))
@@ -287,9 +412,9 @@ def get_filtered_appointments(
 
 
 def get_recent_call_logs(
-    db_path: Union[str, Path], limit: int = 50
+    db_path: Union[str, Path], limit: int = 200
 ) -> List[Dict[str, Any]]:
-    """Retrieve recent call/chat interaction logs with PII masking."""
+    """Retrieve recent call/chat interaction logs with PII masking and PKT timestamps."""
     conn = _get_ro_connection(db_path)
     if conn is None:
         return []
@@ -308,6 +433,8 @@ def get_recent_call_logs(
             for r in rows:
                 item = dict(r)
                 item["transcript"] = mask_pii_in_text(item.get("transcript", ""))
+                item["created_at_pkt"] = format_timestamp_pkt(item.get("created_at"))
+                item["created_at"] = format_timestamp_pkt(item.get("created_at"))
                 logs.append(item)
             return logs
     except Exception:
@@ -317,9 +444,9 @@ def get_recent_call_logs(
 
 
 def get_recent_security_events(
-    db_path: Union[str, Path], limit: int = 50
+    db_path: Union[str, Path], limit: int = 200
 ) -> List[Dict[str, Any]]:
-    """Retrieve recent security audit logs with PII masking."""
+    """Retrieve recent security audit logs with PII masking and PKT timestamps."""
     conn = _get_ro_connection(db_path)
     if conn is None:
         return []
@@ -338,6 +465,8 @@ def get_recent_security_events(
             for r in rows:
                 item = dict(r)
                 item["detail"] = mask_pii_in_text(item.get("detail", ""))
+                item["created_at_pkt"] = format_timestamp_pkt(item.get("created_at"))
+                item["created_at"] = format_timestamp_pkt(item.get("created_at"))
                 events.append(item)
             return events
     except Exception:
