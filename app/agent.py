@@ -22,7 +22,7 @@ import re
 import threading
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 
@@ -179,9 +179,43 @@ def _are_sentences_similar(s1: str, s2: str) -> bool:
 
 
 PLACEHOLDER_REGEX = re.compile(
-    r"(?:\*{3,}|\([^\)]*(?:you'll provide|to be provided|tbd|provide later)[^\)]*\)|\[(?:your\s+[^\]]+|tbd|placeholder)\])",
+    r"(?:\*{3,}|_{3,}|\bTBD\b|\([^\)]*(?:you'll provide|to be provided|tbd|provide later)[^\)]*\)|\[(?:your\s+[^\]]+|phone|email|name|date|time|tbd|placeholder)\])",
     re.IGNORECASE,
 )
+
+_PREMATURE_CONFIRM_RE = re.compile(
+    r"(?:please\s+confirm|confirm\s*\(\s*yes\s*/\s*no\s*\)|would\s+you\s+like\s+(?:me\s+)?to\s+confirm|shall\s+i\s+confirm|do\s+you\s+confirm)",
+    re.IGNORECASE,
+)
+
+_USER_PHONE_RE = re.compile(r"\+?\d[\d\s\-\(\)\.]{5,}\d")
+_USER_EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
+
+
+def _extract_provided_contacts(user_messages: Optional[List[str]]) -> Tuple[bool, bool]:
+    """Return (has_phone, has_email) detected across the session's user messages."""
+    if not user_messages:
+        return False, False
+    combined = "\n".join(m for m in user_messages if m)
+    has_email = bool(_USER_EMAIL_RE.search(combined))
+    # Remove ISO dates (YYYY-MM-DD) and times (HH:MM) so dates like 2026-12-02
+    # are never misclassified as 8-digit phone numbers.
+    phone_scan = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", combined)
+    phone_scan = re.sub(r"\b\d{1,2}:\d{2}(?:\s*[AP]M)?\b", " ", phone_scan, flags=re.IGNORECASE)
+    has_phone = any(
+        7 <= len(re.sub(r"\D", "", m.group(0))) <= 15
+        for m in _USER_PHONE_RE.finditer(phone_scan)
+    )
+    return has_phone, has_email
+
+
+def _missing_contact_prompt(has_phone: bool, has_email: bool) -> str:
+    """Return a concise single-question prompt for missing contact details."""
+    if not has_phone and not has_email:
+        return "Could you please share your phone number and email address?"
+    if not has_phone:
+        return "Could you please share your phone number?"
+    return "Could you please share your email address?"
 
 
 def _clean_artifacts(text: str) -> str:
@@ -199,11 +233,12 @@ def _clean_artifacts(text: str) -> str:
     return t
 
 
-def _deduplicate_reply(text: str) -> str:
+def _deduplicate_reply(text: str, user_messages: Optional[List[str]] = None) -> str:
     """
     Post-process LLM response to eliminate repetition loops and formatting bugs:
     - Cleans repeated ellipsis artifacts and fragmented filler words.
-    - Strips sentences containing placeholder text (e.g. '*******', '(you'll provide)').
+    - Strips sentences containing placeholder text (e.g. '*******', '_____', 'TBD', '(you'll provide)').
+    - Strips premature booking confirmation prompts when phone/email is missing or placeholders appeared.
     - Deduplicates repeated confirmation sentences and APT-XXXXXX reference codes.
     - Limits conversational follow-up questions to ONLY the first valid question.
     - Preserves structured outputs (multi-line slot lists, booking confirmations).
@@ -223,6 +258,20 @@ def _deduplicate_reply(text: str) -> str:
     is_struct = _is_structured_output(text)
     has_newlines = "\n" in text
     has_apt_code = bool(re.search(r"\bAPT-[A-Z0-9]{4,}\b", text, re.IGNORECASE))
+    is_modify_flow = bool(
+        has_apt_code
+        or re.search(r"\b(?:cancel|reschedule|mansookh|badal)\b", text, re.IGNORECASE)
+    )
+
+    saw_placeholder = bool(PLACEHOLDER_REGEX.search(text))
+    if user_messages is not None and not is_modify_flow:
+        has_phone, has_email = _extract_provided_contacts(user_messages)
+        missing_contact = not (has_phone and has_email)
+    else:
+        has_phone, has_email = True, True
+        missing_contact = False
+
+    strip_premature_confirm = (not is_modify_flow) and (missing_contact or saw_placeholder)
 
     if has_newlines:
         raw_units: List[str] = []
@@ -243,10 +292,18 @@ def _deduplicate_reply(text: str) -> str:
     seen_apt_codes: Set[str] = set()
     has_confirmed_summary = False
     has_asked_question = False
+    did_strip_premature = False
 
     for unit in raw_units:
         # 1. Strip / discard sentences containing placeholder patterns
         if PLACEHOLDER_REGEX.search(unit):
+            did_strip_premature = True
+            continue
+
+        # 1b. Strip premature booking confirmation prompts when contact info is missing
+        # or when placeholder blanks appeared in the same reply.
+        if strip_premature_confirm and _PREMATURE_CONFIRM_RE.search(unit):
+            did_strip_premature = True
             continue
 
         # 2. Check for duplicate APT reference code or repeat confirmation sentence
@@ -312,7 +369,26 @@ def _deduplicate_reply(text: str) -> str:
             break
 
     if not kept_units:
+        if strip_premature_confirm and did_strip_premature:
+            return _missing_contact_prompt(
+                has_phone if user_messages is not None else False,
+                has_email if user_messages is not None else False,
+            )
         return text
+
+    if strip_premature_confirm and did_strip_premature:
+        joined = " ".join(kept_units)
+        asks_contact = bool(
+            re.search(r"\b(?:phone|number|email|contact)\b", joined, re.IGNORECASE)
+            and "?" in joined
+        )
+        if not asks_contact:
+            kept_units.append(
+                _missing_contact_prompt(
+                    has_phone if user_messages is not None else False,
+                    has_email if user_messages is not None else False,
+                )
+            )
 
     if has_newlines and is_struct:
         return "\n".join(kept_units)
@@ -423,13 +499,13 @@ RULES & BEHAVIOR:
    - If the user greets in Roman Urdu (e.g. "Salam", "Mujhe appointment chahiye"), reply in natural Roman Urdu.
 
 5. COLLECTING DETAILS:
-   - For booking, collect missing details one at a time: customer name, phone number, email address, service type, appointment date, and time slot.
-   - Ask for at most ONE missing detail per turn (or at most phone + email together).
-   - NEVER generate a confirmation summary or write placeholder text such as '*******', '(you\'ll provide)', '(to be provided)', '[your number]', or '[your email]' before the customer has actually provided their name, phone, and email.
+   - For booking, collect ALL 6 required fields before confirming: Full Name, Service Type, Date, Time Slot, Phone Number (7-15 digits), and Email Address.
+   - Ask concisely for at most ONE missing detail per turn (or at most phone + email together).
+   - NEVER summarize a partial booking with blanks or placeholders such as '_____', 'phone _____', 'email _____', 'TBD', '*******', '(you\'ll provide)', '(to be provided)', '[your number]', or '[your email]', and NEVER ask "Please confirm (yes/no)" while ANY of the 6 fields is still missing.
    - When the user mentions relative dates like "today", "tomorrow", "kal", "parson", or "next Monday", resolve them to YYYY-MM-DD using today's date ({today_str}) and state the resolved date and weekday clearly to the user.
 
 6. CONFIRMATION GATE:
-   - You must ONLY present the final booking confirmation summary after the user has actually provided ALL required fields: full name, service type, date, time, valid phone number (7–15 digits), and email address. Never use placeholders or assume missing details.
+   - You must ONLY present the final booking confirmation summary and ask "Please confirm (yes/no)" AFTER the user has explicitly provided ALL 6 required fields: full name, service type, date, time, valid phone number (7-15 digits), and email address. If any field is missing, ask concisely for the next missing field(s) only. Never use placeholders or assume missing details.
    - Before executing book_appointment, cancel_appointment, or reschedule_appointment, you MUST state a clear summary of all details (service, weekday, date, time slot, and name) and ask the user to confirm.
    - Pass user_confirmed=true ONLY when the user has explicitly confirmed (e.g. "yes", "confirmed", "theek hai", "haan").
    - If user_confirmed=false or missing, the system will reject the tool call.
@@ -696,7 +772,12 @@ class Agent:
                 else:
                     # Model produced final text reply
                     raw_reply = message.content or ""
-                    final_reply = _deduplicate_reply(raw_reply)
+                    session_user_msgs = [
+                        str(m.get("content", ""))
+                        for m in turn_messages
+                        if m.get("role") == "user"
+                    ]
+                    final_reply = _deduplicate_reply(raw_reply, user_messages=session_user_msgs)
                     assistant_record["content"] = final_reply
                     turn_messages.append(assistant_record)
                     break
@@ -712,7 +793,12 @@ class Agent:
             final_reply = "I'm having trouble right now, our team will contact you"
 
         # Ensure final_reply is deduplicated before persistence and return
-        final_reply = _deduplicate_reply(final_reply)
+        session_user_msgs = [
+            str(m.get("content", ""))
+            for m in turn_messages
+            if m.get("role") == "user"
+        ]
+        final_reply = _deduplicate_reply(final_reply, user_messages=session_user_msgs)
 
         # Update conversation session memory (without system prompt)
         history_to_save = [m for m in turn_messages if m.get("role") != "system"]

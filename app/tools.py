@@ -41,6 +41,7 @@ from app.database import (
 VALID_SERVICES = (
     "Custom AI Solutions",
     "RAG Systems",
+    "Agentic Workflows",
     "Full-Stack Web Dev",
     "Workflow Automation",
 )

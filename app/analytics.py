@@ -89,6 +89,20 @@ def _get_ro_connection(db_path: Union[str, Path]) -> Optional[sqlite3.Connection
         return None
 
 
+def check_db_connected(db_path: Union[str, Path]) -> bool:
+    """Verify the SQLite database can be opened and queried in read-only mode."""
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return False
+    try:
+        conn.execute("SELECT 1").fetchone()
+        return True
+    except Exception:
+        return False
+    finally:
+        conn.close()
+
+
 def get_kpis(db_path: Union[str, Path]) -> Dict[str, Any]:
     """
     Compute operational KPIs:
@@ -323,6 +337,32 @@ def get_bookings_per_day(db_path: Union[str, Path]) -> Dict[str, int]:
                 """
                 SELECT date, COUNT(*) as c 
                 FROM appointments 
+                GROUP BY date 
+                ORDER BY date ASC
+                """
+            ).fetchall()
+            for r in rows:
+                result[str(r["date"])] = int(r["c"])
+            return result
+    except Exception:
+        return result
+    finally:
+        conn.close()
+
+
+def get_active_bookings_per_day(db_path: Union[str, Path]) -> Dict[str, int]:
+    """Return active (status = 'booked') appointment counts grouped by date (YYYY-MM-DD -> count)."""
+    result: Dict[str, int] = {}
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return result
+    try:
+        with conn:
+            rows = conn.execute(
+                """
+                SELECT date, COUNT(*) as c 
+                FROM appointments 
+                WHERE status = 'booked'
                 GROUP BY date 
                 ORDER BY date ASC
                 """

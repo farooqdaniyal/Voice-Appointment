@@ -187,3 +187,25 @@ def test_correct_password_renders_navigation_and_masks_pii(dashboard_db: str):
     )
     # Password must NEVER be exposed
     assert "SuperSecureAdminPass99!" not in all_rendered_text
+
+
+def test_xss_escaped_in_call_log_summary(dashboard_db: str):
+    """call_log summary containing <script>alert(1)</script> is HTML-escaped in rendered output."""
+    create_call_log(
+        session_id="dash-xss-1",
+        interaction_type="text",
+        transcript="User: Hello",
+        summary="<script>alert(1)</script>",
+        escalated=0,
+        db_path=dashboard_db,
+    )
+
+    at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+    at.run()
+
+    at.text_input[0].input("SuperSecureAdminPass99!")
+    at.button[0].click().run()
+
+    rendered_markdown = "\n".join(m.value for m in at.markdown)
+    assert "<script>alert(1)</script>" not in rendered_markdown
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered_markdown

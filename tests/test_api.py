@@ -11,6 +11,7 @@ Validates:
 """
 
 import uuid
+from datetime import date, timedelta
 from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
@@ -324,8 +325,9 @@ def test_public_slots_and_health(test_setup):
     assert h.status_code == 200
     assert h.json()["status"] == "healthy"
 
-    # Slots
-    s = client.get("/slots/2026-12-30")
+    # Slots — use a future date computed at runtime so the test never expires
+    future_slots_date = (date.today() + timedelta(days=30)).isoformat()
+    s = client.get(f"/slots/{future_slots_date}")
     assert s.status_code == 200
     assert s.json()["success"] is True
     assert s.json()["data"]["total_available"] == 16

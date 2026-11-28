@@ -14,6 +14,7 @@ Tests:
 """
 
 import json
+from datetime import datetime, date, timedelta
 from pathlib import Path
 import re
 from typing import Any, List, Optional
@@ -780,17 +781,29 @@ def test_deduplicate_reply_cleans_ellipsis_garbage_and_duplicate_confirmation():
 def test_tools_return_exact_weekday_name_for_dates(temp_db):
     """
     check_available_slots, book_appointment, and reschedule_appointment return the exact
-    Python-computed weekday name (Wednesday for 2026-11-25).
+    Python-computed weekday name. Uses dynamically computed future Wednesday/Thursday
+    so the test never fails due to past-date rejection.
     """
     from app.tools import book_appointment, check_available_slots, reschedule_appointment
 
-    test_date = "2026-11-25"  # A Wednesday
+    # Compute the next Wednesday strictly after today (never today itself)
+    today_pkt = date.today()
+    days_until_wed = (2 - today_pkt.weekday()) % 7 or 7
+    next_wednesday = today_pkt + timedelta(days=days_until_wed)
+    next_thursday = next_wednesday + timedelta(days=1)
+
+    test_date = next_wednesday.isoformat()
+    test_date_next = next_thursday.isoformat()
+    expected_weekday = next_wednesday.strftime("%A")       # "Wednesday"
+    expected_next_weekday = next_thursday.strftime("%A")   # "Thursday"
+    assert expected_weekday == "Wednesday"
+    assert expected_next_weekday == "Thursday"
 
     # 1. check_available_slots
     slots_res = check_available_slots(test_date, db_path=temp_db)
     assert slots_res["success"] is True
     assert slots_res["data"]["weekday"] == "Wednesday"
-    assert "Wednesday, 2026-11-25" in slots_res["message"]
+    assert f"Wednesday, {test_date}" in slots_res["message"]
 
     # 2. book_appointment
     book_res = book_appointment(
@@ -804,20 +817,20 @@ def test_tools_return_exact_weekday_name_for_dates(temp_db):
     )
     assert book_res["success"] is True
     assert book_res["data"]["weekday"] == "Wednesday"
-    assert "Wednesday, 2026-11-25" in book_res["message"]
+    assert f"Wednesday, {test_date}" in book_res["message"]
     ref_code = book_res["data"]["reference_code"]
 
-    # 3. reschedule_appointment (reschedule to 2026-11-26, which is a Thursday)
+    # 3. reschedule_appointment to the following Thursday
     resched_res = reschedule_appointment(
         reference_code=ref_code,
         verification_contact="03001234567",
-        new_date="2026-11-26",
+        new_date=test_date_next,
         new_time_slot="11:00",
         db_path=temp_db,
     )
     assert resched_res["success"] is True
     assert resched_res["data"]["weekday"] == "Thursday"
-    assert "Thursday, 2026-11-26" in resched_res["message"]
+    assert f"Thursday, {test_date_next}" in resched_res["message"]
 
 
 def test_deduplicate_reply_handles_missing_space_after_punctuation_and_single_question():
@@ -846,3 +859,62 @@ def test_deduplicate_reply_handles_missing_space_after_punctuation_and_single_qu
     # Must be a single concise response (at most 2 sentences)
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", cleaned) if s.strip()]
     assert 1 <= len(sentences) <= 2
+
+
+def test_deduplicate_reply_strips_blank_placeholders_and_premature_confirmation():
+    """
+    When the LLM emits blank placeholders (e.g. 'phone _____', 'email _____', 'TBD')
+    and/or asks 'Please confirm (yes/no)' before phone and email are provided,
+    _deduplicate_reply must strip both the blanks and premature confirmation and ask
+    for the missing contact details instead.
+    """
+    premature = (
+        "You're booking Custom AI Solutions for Alice on Wednesday, 2026-12-02 at 10:00 AM, "
+        "phone _____, email _____. Please confirm (yes/no)."
+    )
+    cleaned = _deduplicate_reply(
+        premature,
+        user_messages=["I want Custom AI Solutions on 2026-12-02 at 10:00 AM for Alice."],
+    )
+
+    assert "_____" not in cleaned
+    assert "please confirm" not in cleaned.lower()
+    assert "phone number" in cleaned.lower()
+    assert "email address" in cleaned.lower()
+
+
+def test_agent_blocks_premature_confirmation_when_phone_or_email_missing(temp_db):
+    """
+    Full Agent.handle_message flow:
+    - Turn 1: User has NOT provided phone/email; fake LLM attempts partial summary with
+      '_____' and 'Please confirm (yes/no)'. Guard strips them and asks for phone/email.
+    - Turn 2: User provides phone & email; confirmation prompt is now allowed through.
+    """
+    responses = [
+        FakeCompletionResponse(
+            content=(
+                "Your booking for Custom AI Solutions is for Alice, phone _____, email _____. "
+                "Please confirm (yes/no)."
+            )
+        ),
+        FakeCompletionResponse(
+            content="Please confirm (yes/no) your Custom AI Solutions booking for Alice on 2026-12-02 at 10:00 AM."
+        ),
+    ]
+    client = FakeGroqClient(responses)
+    agent = Agent(client=client)
+
+    r1 = agent.handle_message(
+        session_id="session-missing-contact",
+        user_text="Book Custom AI Solutions for Alice on 2026-12-02 at 10:00 AM.",
+    )
+    assert "_____" not in r1["reply"]
+    assert "please confirm" not in r1["reply"].lower()
+    assert "phone" in r1["reply"].lower()
+    assert "email" in r1["reply"].lower()
+
+    r2 = agent.handle_message(
+        session_id="session-missing-contact",
+        user_text="My phone is 03001234567 and email is alice@example.com.",
+    )
+    assert "Please confirm (yes/no)" in r2["reply"]

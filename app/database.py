@@ -35,6 +35,7 @@ DEFAULT_DB_PATH = os.getenv("DB_PATH", "appointments.db")
 VALID_SERVICE_TYPES = (
     "Custom AI Solutions",
     "RAG Systems",
+    "Agentic Workflows",
     "Full-Stack Web Dev",
     "Workflow Automation",
 )
@@ -193,6 +194,7 @@ CREATE TABLE IF NOT EXISTS appointments (
         service_type IN (
             'Custom AI Solutions',
             'RAG Systems',
+            'Agentic Workflows',
             'Full-Stack Web Dev',
             'Workflow Automation'
         )
@@ -298,6 +300,52 @@ def init_db(db_path: Optional[Union[str, Path]] = None) -> None:
     target_path = str(db_path) if db_path is not None else get_db_path()
     with get_db(db_path=target_path, write=True) as conn:
         conn.executescript(SCHEMA_SQL)
+        # Idempotent migration: if an existing appointments table lacks 'Agentic Workflows'
+        # in its CHECK constraint, rebuild it safely while preserving all rows.
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='appointments'"
+        ).fetchone()
+        if row and row["sql"] and "Agentic Workflows" not in row["sql"]:
+            conn.executescript(
+                """
+                CREATE TABLE appointments_migrated (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    reference_code TEXT UNIQUE NOT NULL,
+                    customer_name TEXT NOT NULL,
+                    customer_phone TEXT NOT NULL,
+                    customer_email TEXT NOT NULL,
+                    service_type TEXT NOT NULL CHECK (
+                        service_type IN (
+                            'Custom AI Solutions',
+                            'RAG Systems',
+                            'Agentic Workflows',
+                            'Full-Stack Web Dev',
+                            'Workflow Automation'
+                        )
+                    ),
+                    date TEXT NOT NULL,
+                    time_slot TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'booked' CHECK (status IN ('booked', 'canceled')),
+                    rescheduled_from TEXT NULL,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO appointments_migrated (
+                    id, reference_code, customer_name, customer_phone, customer_email,
+                    service_type, date, time_slot, status, rescheduled_from, created_at
+                )
+                SELECT
+                    id, reference_code, customer_name, customer_phone, customer_email,
+                    service_type, date, time_slot, status, rescheduled_from, created_at
+                FROM appointments;
+                DROP TABLE appointments;
+                ALTER TABLE appointments_migrated RENAME TO appointments;
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_active_slot
+                    ON appointments(date, time_slot) WHERE status = 'booked';
+                CREATE INDEX IF NOT EXISTS idx_appointments_ref ON appointments(reference_code);
+                CREATE INDEX IF NOT EXISTS idx_appointments_date ON appointments(date);
+                CREATE INDEX IF NOT EXISTS idx_appointments_email ON appointments(customer_email);
+                """
+            )
 
 
 # ==============================================================================
