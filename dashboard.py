@@ -189,32 +189,50 @@ def apply_theme_css() -> None:
             border-color: {_BORDER};
         }}
 
-        /* Visually hide native radio input & circle ONLY (never stMarkdownContainer / <p>) */
+        /* Visually hide native radio input & circle/dot ONLY (never stMarkdownContainer / <p>) */
         [data-testid="stSidebar"] [role="radiogroup"] input[type="radio"] {{
             position: absolute !important;
             opacity: 0 !important;
-            width: 1px !important;
-            height: 1px !important;
-            margin: 0 !important;
-            pointer-events: none !important;
-        }}
-
-        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-child:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])),
-        [data-testid="stSidebar"] [role="radiogroup"] label > span:first-child:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) {{
-            position: absolute !important;
-            opacity: 0 !important;
             width: 0 !important;
+            min-width: 0 !important;
+            max-width: 0 !important;
             height: 0 !important;
+            min-height: 0 !important;
+            max-height: 0 !important;
+            overflow: hidden !important;
             margin: 0 !important;
             padding: 0 !important;
             border: 0 !important;
-            overflow: hidden !important;
+            flex: 0 0 0 !important;
+            appearance: none !important;
+            -webkit-appearance: none !important;
             pointer-events: none !important;
         }}
 
-        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-child:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) *,
-        [data-testid="stSidebar"] [role="radiogroup"] label > span:first-child:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) * {{
+        [data-testid="stSidebar"] [role="radiogroup"] label div:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])):not([data-testid="stMarkdownContainer"] *),
+        [data-testid="stSidebar"] [role="radiogroup"] label span:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])):not([data-testid="stMarkdownContainer"] *) {{
+            position: absolute !important;
             opacity: 0 !important;
+            width: 0 !important;
+            min-width: 0 !important;
+            max-width: 0 !important;
+            height: 0 !important;
+            min-height: 0 !important;
+            max-height: 0 !important;
+            overflow: hidden !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            border: 0 !important;
+            flex: 0 0 0 !important;
+            pointer-events: none !important;
+        }}
+
+        [data-testid="stSidebar"] [role="radiogroup"] label div:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])):not([data-testid="stMarkdownContainer"] *)::before,
+        [data-testid="stSidebar"] [role="radiogroup"] label div:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])):not([data-testid="stMarkdownContainer"] *)::after,
+        [data-testid="stSidebar"] [role="radiogroup"] label span:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])):not([data-testid="stMarkdownContainer"] *)::before,
+        [data-testid="stSidebar"] [role="radiogroup"] label span:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])):not([data-testid="stMarkdownContainer"] *)::after {{
+            content: none !important;
+            display: none !important;
         }}
 
         /* Ensure label text container is always visible beside the icon */
@@ -223,6 +241,11 @@ def apply_theme_css() -> None:
             display: block !important;
             opacity: 1 !important;
             visibility: visible !important;
+            position: static !important;
+            width: auto !important;
+            height: auto !important;
+            overflow: visible !important;
+            flex: 1 1 auto !important;
             margin: 0 !important;
             font-size: 0.9rem !important;
             line-height: 1.35 !important;
