@@ -191,24 +191,29 @@ def apply_theme_css() -> None:
 
         /* Visually hide native radio input & circle ONLY (never stMarkdownContainer / <p>) */
         [data-testid="stSidebar"] [role="radiogroup"] input[type="radio"] {{
-            position: absolute;
-            opacity: 0;
-            width: 1px;
-            height: 1px;
-            pointer-events: none;
+            position: absolute !important;
+            opacity: 0 !important;
+            width: 1px !important;
+            height: 1px !important;
+            margin: 0 !important;
+            pointer-events: none !important;
         }}
 
-        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-child:not([data-testid="stMarkdownContainer"]),
-        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-of-type:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) {{
-            position: absolute;
-            opacity: 0;
-            width: 1px;
-            height: 1px;
-            overflow: hidden;
-            pointer-events: none;
+        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-child:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])),
+        [data-testid="stSidebar"] [role="radiogroup"] label > span:first-child:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) {{
+            position: absolute !important;
+            opacity: 0 !important;
+            width: 0 !important;
+            height: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+            border: 0 !important;
+            overflow: hidden !important;
+            pointer-events: none !important;
         }}
 
-        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-of-type:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) * {{
+        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-child:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) *,
+        [data-testid="stSidebar"] [role="radiogroup"] label > span:first-child:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) * {{
             opacity: 0 !important;
         }}
 
@@ -248,7 +253,7 @@ def apply_theme_css() -> None:
             font-weight: 600 !important;
         }}
 
-        /* Crisp inline SVG icons for each navigation pill */
+        /* Crisp inline SVG icons for each navigation pill (supports direct labels or wrapped labels) */
         [data-testid="stSidebar"] [role="radiogroup"] label::before {{
             content: "";
             display: inline-block;
@@ -269,23 +274,28 @@ def apply_theme_css() -> None:
             background-color: {_TEXT};
         }}
 
-        [data-testid="stSidebar"] [role="radiogroup"] label:nth-of-type(1)::before {{
+        [data-testid="stSidebar"] [role="radiogroup"] > label:nth-child(1)::before,
+        [data-testid="stSidebar"] [role="radiogroup"] > div:nth-child(1) label::before {{
             -webkit-mask-image: url("{_ICON_OVERVIEW}");
             mask-image: url("{_ICON_OVERVIEW}");
         }}
-        [data-testid="stSidebar"] [role="radiogroup"] label:nth-of-type(2)::before {{
+        [data-testid="stSidebar"] [role="radiogroup"] > label:nth-child(2)::before,
+        [data-testid="stSidebar"] [role="radiogroup"] > div:nth-child(2) label::before {{
             -webkit-mask-image: url("{_ICON_APPOINTMENTS}");
             mask-image: url("{_ICON_APPOINTMENTS}");
         }}
-        [data-testid="stSidebar"] [role="radiogroup"] label:nth-of-type(3)::before {{
+        [data-testid="stSidebar"] [role="radiogroup"] > label:nth-child(3)::before,
+        [data-testid="stSidebar"] [role="radiogroup"] > div:nth-child(3) label::before {{
             -webkit-mask-image: url("{_ICON_CONVERSATIONS}");
             mask-image: url("{_ICON_CONVERSATIONS}");
         }}
-        [data-testid="stSidebar"] [role="radiogroup"] label:nth-of-type(4)::before {{
+        [data-testid="stSidebar"] [role="radiogroup"] > label:nth-child(4)::before,
+        [data-testid="stSidebar"] [role="radiogroup"] > div:nth-child(4) label::before {{
             -webkit-mask-image: url("{_ICON_SECURITY}");
             mask-image: url("{_ICON_SECURITY}");
         }}
-        [data-testid="stSidebar"] [role="radiogroup"] label:nth-of-type(5)::before {{
+        [data-testid="stSidebar"] [role="radiogroup"] > label:nth-child(5)::before,
+        [data-testid="stSidebar"] [role="radiogroup"] > div:nth-child(5) label::before {{
             -webkit-mask-image: url("{_ICON_SETTINGS}");
             mask-image: url("{_ICON_SETTINGS}");
         }}

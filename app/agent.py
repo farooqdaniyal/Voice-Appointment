@@ -198,9 +198,13 @@ def _extract_provided_contacts(user_messages: Optional[List[str]]) -> Tuple[bool
         return False, False
     combined = "\n".join(m for m in user_messages if m)
     has_email = bool(_USER_EMAIL_RE.search(combined))
+    # Strip ISO dates (YYYY-MM-DD) and times (HH:MM) before phone scan so dates are
+    # never misclassified as 8-digit phone numbers.
+    phone_scan = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", combined)
+    phone_scan = re.sub(r"\b\d{1,2}:\d{2}\b", " ", phone_scan)
     has_phone = any(
         7 <= len(re.sub(r"\D", "", m.group(0))) <= 15
-        for m in _USER_PHONE_RE.finditer(combined)
+        for m in _USER_PHONE_RE.finditer(phone_scan)
     )
     return has_phone, has_email
 
@@ -288,15 +292,18 @@ def _deduplicate_reply(text: str, user_messages: Optional[List[str]] = None) -> 
     seen_apt_codes: Set[str] = set()
     has_confirmed_summary = False
     has_asked_question = False
+    did_strip_premature = False
 
     for unit in raw_units:
         # 1. Strip / discard sentences containing placeholder patterns
         if PLACEHOLDER_REGEX.search(unit):
+            did_strip_premature = True
             continue
 
         # 1b. Strip premature booking confirmation prompts when contact info is missing
         # or when placeholder blanks appeared in the same reply.
         if strip_premature_confirm and _PREMATURE_CONFIRM_RE.search(unit):
+            did_strip_premature = True
             continue
 
         # 2. Check for duplicate APT reference code or repeat confirmation sentence
@@ -362,14 +369,14 @@ def _deduplicate_reply(text: str, user_messages: Optional[List[str]] = None) -> 
             break
 
     if not kept_units:
-        if strip_premature_confirm:
+        if strip_premature_confirm and did_strip_premature:
             return _missing_contact_prompt(
                 has_phone if user_messages is not None else False,
                 has_email if user_messages is not None else False,
             )
         return text
 
-    if strip_premature_confirm:
+    if strip_premature_confirm and did_strip_premature:
         joined = " ".join(kept_units)
         asks_contact = bool(
             re.search(r"\b(?:phone|number|email|contact)\b", joined, re.IGNORECASE)
