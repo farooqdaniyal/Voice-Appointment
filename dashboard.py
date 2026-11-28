@@ -18,6 +18,7 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from app.agent import SESSION_IDLE_TTL_SECONDS, SESSION_MAX_MESSAGES
 from app.analytics import (
     check_db_connected,
     get_active_bookings_per_day,
@@ -31,9 +32,15 @@ from app.analytics import (
     get_recent_security_events,
     get_total_appointments,
 )
+from app.security import rate_limiter, verification_lockout
+from app.voice import MAX_AUDIO_BYTES
 
 # Load environment configuration
 load_dotenv()
+
+# Login brute-force policy constants
+LOGIN_MAX_ATTEMPTS = 5
+LOGIN_LOCKOUT_SECONDS = 60.0
 
 # Insecure placeholder passwords that must be rejected
 DISALLOWED_ADMIN_PASSWORDS = {
@@ -164,6 +171,7 @@ def apply_theme_css() -> None:
             position: relative;
             display: flex;
             align-items: center;
+            gap: 10px;
             width: 100%;
             border-radius: 12px;
             padding: 10px 14px;
@@ -181,7 +189,7 @@ def apply_theme_css() -> None:
             border-color: {_BORDER};
         }}
 
-        /* Visually hide native radio input & circle without display:none for keyboard focus */
+        /* Visually hide native radio input & circle ONLY (never stMarkdownContainer / <p>) */
         [data-testid="stSidebar"] [role="radiogroup"] input[type="radio"] {{
             position: absolute;
             opacity: 0;
@@ -190,13 +198,31 @@ def apply_theme_css() -> None:
             pointer-events: none;
         }}
 
-        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-child {{
+        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-child:not([data-testid="stMarkdownContainer"]),
+        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-of-type:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) {{
             position: absolute;
             opacity: 0;
             width: 1px;
             height: 1px;
             overflow: hidden;
             pointer-events: none;
+        }}
+
+        [data-testid="stSidebar"] [role="radiogroup"] label > div:first-of-type:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])) * {{
+            opacity: 0 !important;
+        }}
+
+        /* Ensure label text container is always visible beside the icon */
+        [data-testid="stSidebar"] [role="radiogroup"] label [data-testid="stMarkdownContainer"],
+        [data-testid="stSidebar"] [role="radiogroup"] label p {{
+            display: block !important;
+            opacity: 1 !important;
+            visibility: visible !important;
+            margin: 0 !important;
+            font-size: 0.9rem !important;
+            line-height: 1.35 !important;
+            color: inherit !important;
+            white-space: normal !important;
         }}
 
         /* Focus-visible ring on pill */
@@ -228,7 +254,6 @@ def apply_theme_css() -> None:
             display: inline-block;
             width: 18px;
             height: 18px;
-            margin-right: 10px;
             flex-shrink: 0;
             background-color: {_MUTED};
             -webkit-mask-size: contain;
@@ -511,19 +536,119 @@ def apply_theme_css() -> None:
             white-space: nowrap;
         }}
 
-        .apex-badge-booked {{
-            background: rgba(22, 163, 74, 0.12);
-            color: {_SUCCESS};
+        .apex-badge-booked,
+        .apex-pill-booked {{
+            background: #DCFCE7;
+            color: #166534;
         }}
 
-        .apex-badge-moved {{
-            background: rgba(37, 99, 235, 0.12);
-            color: {_BLUE};
+        .apex-badge-moved,
+        .apex-pill-moved {{
+            background: #DBEAFE;
+            color: #1D4ED8;
         }}
 
-        .apex-badge-canceled {{
-            background: rgba(220, 38, 38, 0.12);
-            color: {_DANGER};
+        .apex-badge-canceled,
+        .apex-pill-canceled {{
+            background: #FEE2E2;
+            color: #B91C1C;
+        }}
+
+        /* ── Shared SaaS Table Card ───────────────────────────── */
+        .apex-table-card {{
+            background: {_CARD};
+            border: 1px solid {_BORDER};
+            border-radius: 16px;
+            box-shadow: 0 4px 16px rgba(249, 115, 22, 0.05);
+            overflow-x: auto;
+            margin-bottom: 1rem;
+        }}
+
+        .apex-table-card-head {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 14px 18px;
+            border-bottom: 1px solid {_BORDER};
+        }}
+
+        .apex-table-card-title {{
+            font-size: 1rem;
+            font-weight: 700;
+            color: {_TEXT};
+        }}
+
+        .apex-table-card-sub {{
+            font-size: 0.78rem;
+            color: {_MUTED};
+        }}
+
+        table.apex-table {{
+            width: 100%;
+            border-collapse: collapse;
+            text-align: left;
+            font-size: 0.86rem;
+        }}
+
+        table.apex-table thead tr {{
+            background: {_BG_SOFT};
+            border-bottom: 1px solid {_BORDER};
+        }}
+
+        table.apex-table th {{
+            padding: 12px 14px;
+            color: #475569;
+            font-weight: 600;
+            font-size: 13px;
+            white-space: nowrap;
+        }}
+
+        table.apex-table tbody tr {{
+            border-bottom: 1px solid #F8EDE2;
+            transition: background-color 0.12s ease;
+        }}
+
+        table.apex-table tbody tr:last-child {{
+            border-bottom: none;
+        }}
+
+        table.apex-table tbody tr:hover {{
+            background: #FFFBF5;
+        }}
+
+        table.apex-table td {{
+            padding: 12px 14px;
+            color: {_TEXT};
+            vertical-align: middle;
+        }}
+
+        table.apex-table td.apex-td-bold {{
+            color: #0F172A;
+            font-weight: 700;
+            white-space: nowrap;
+        }}
+
+        table.apex-table td.apex-td-trunc {{
+            max-width: 240px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }}
+
+        table.apex-table td.apex-td-empty {{
+            text-align: center;
+            padding: 28px 14px;
+            color: {_MUTED};
+            font-size: 0.9rem;
+        }}
+
+        .apex-pill {{
+            display: inline-block;
+            padding: 3px 10px;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+            white-space: nowrap;
         }}
 
         .apex-activity-dot {{
@@ -648,12 +773,14 @@ def render_login_gate(configured_admin_pw: str) -> None:
                     attempts = int(st.session_state.get("failed_login_attempts", 0)) + 1
                     st.session_state["failed_login_attempts"] = attempts
 
-                    if attempts >= 5:
-                        st.session_state["lockout_until"] = time.time() + 60.0
+                    if attempts >= LOGIN_MAX_ATTEMPTS:
+                        st.session_state["lockout_until"] = time.time() + LOGIN_LOCKOUT_SECONDS
                         st.session_state["failed_login_attempts"] = 0
-                        st.error("Too many failed attempts. Login form is locked for 60 seconds.")
+                        st.error(
+                            f"Too many failed attempts. Login form is locked for {int(LOGIN_LOCKOUT_SECONDS)} seconds."
+                        )
                     else:
-                        remaining_attempts = 5 - attempts
+                        remaining_attempts = LOGIN_MAX_ATTEMPTS - attempts
                         st.error(
                             f"Invalid administrator password. ({remaining_attempts} attempt(s) remaining)"
                         )
@@ -910,6 +1037,102 @@ def _render_channel_donut(db_path: str) -> None:
         st.altair_chart(chart, use_container_width=True)
 
 
+_STATUS_BADGE_MAP: Dict[str, tuple[str, str]] = {
+    "booked": ("Booked", "apex-pill-booked"),
+    "moved": ("Moved", "apex-pill-moved"),
+    "canceled": ("Canceled", "apex-pill-canceled"),
+}
+
+_ESCALATED_BADGE_MAP: Dict[str, tuple[str, str]] = {
+    "1": ("Escalated", "apex-pill-canceled"),
+    "true": ("Escalated", "apex-pill-canceled"),
+    "yes": ("Escalated", "apex-pill-canceled"),
+    "0": ("Resolved", "apex-pill-booked"),
+    "false": ("Resolved", "apex-pill-booked"),
+    "no": ("Resolved", "apex-pill-booked"),
+}
+
+
+def _normalize_appointment_row(apt: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of an appointment row with normalized display status ('booked'/'moved'/'canceled')."""
+    row = dict(apt)
+    raw_status = str(row.get("status") or "").strip().lower()
+    resched = str(row.get("rescheduled_from") or "").strip()
+    if raw_status == "canceled":
+        row["status_display"] = "canceled"
+    elif raw_status == "moved" or resched:
+        row["status_display"] = "moved"
+    else:
+        row["status_display"] = "booked"
+    return row
+
+
+def render_saas_table(
+    columns: List[tuple[str, str]],
+    rows: List[Dict[str, Any]],
+    empty_message: str = "No records yet.",
+    bold_keys: Optional[set[str]] = None,
+    truncate_keys: Optional[set[str]] = None,
+    badge_key: Optional[str] = None,
+    badge_map: Optional[Dict[str, tuple[str, str]]] = None,
+    title: Optional[str] = None,
+    subtitle: Optional[str] = None,
+) -> None:
+    """Render a warm-cream & orange SaaS table inside a rounded white card with full XSS escaping."""
+    bold_set = bold_keys or set()
+    trunc_set = truncate_keys or set()
+    bmap = badge_map or {}
+
+    header_html = ""
+    if title:
+        sub_html = f"<div class='apex-table-card-sub'>{html.escape(subtitle or '')}</div>" if subtitle else ""
+        header_html = (
+            f"<div class='apex-table-card-head'>"
+            f"  <div class='apex-table-card-title'>{html.escape(title)}</div>"
+            f"  {sub_html}"
+            f"</div>"
+        )
+
+    ths = "".join(f"<th>{html.escape(label)}</th>" for _, label in columns)
+
+    if not rows:
+        body_html = f"<tr><td colspan='{len(columns)}' class='apex-td-empty'>{html.escape(empty_message)}</td></tr>"
+    else:
+        row_chunks: List[str] = []
+        for row in rows:
+            tds: List[str] = []
+            for key, _ in columns:
+                raw_val = row.get(key, "")
+                raw_str = "" if raw_val is None else str(raw_val)
+                escaped_val = html.escape(raw_str)
+
+                if badge_key and key == badge_key and bmap:
+                    norm = raw_str.strip().lower()
+                    badge_label, badge_cls = bmap.get(norm, (raw_str.capitalize() or "Unknown", "apex-pill-moved"))
+                    tds.append(f"<td><span class='apex-pill {badge_cls}'>{html.escape(badge_label)}</span></td>")
+                elif key in trunc_set:
+                    tds.append(f"<td class='apex-td-trunc' title='{escaped_val}'>{escaped_val}</td>")
+                elif key in bold_set:
+                    tds.append(f"<td class='apex-td-bold'>{escaped_val}</td>")
+                else:
+                    tds.append(f"<td>{escaped_val}</td>")
+            row_chunks.append(f"<tr>{''.join(tds)}</tr>")
+        body_html = "".join(row_chunks)
+
+    st.markdown(
+        f"""
+        <div class="apex-table-card">
+          {header_html}
+          <table class="apex-table">
+            <thead><tr>{ths}</tr></thead>
+            <tbody>{body_html}</tbody>
+          </table>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def _appointment_status_badge(status: str, rescheduled_from: str) -> tuple[str, str]:
     """Map DB appointment status to display label and CSS badge class."""
     norm = (status or "").strip().lower()
@@ -1027,6 +1250,99 @@ def _render_ai_activity_card(
     )
 
 
+_APPOINTMENT_TABLE_COLS: List[tuple[str, str]] = [
+    ("reference_code", "Reference"),
+    ("customer_name", "Customer"),
+    ("service_type", "Service"),
+    ("date", "Date"),
+    ("time_slot", "Time (12h)"),
+    ("status_display", "Status"),
+    ("customer_phone", "Phone (Masked)"),
+    ("customer_email", "Email (Masked)"),
+    ("created_at", "Booked At (PKT)"),
+]
+
+
+def _render_appointments_saas_table(
+    appointments: List[Dict[str, Any]],
+    title: str,
+    subtitle: str,
+    empty_message: str = "No appointments yet.",
+) -> None:
+    """Render appointments using the shared SaaS table card."""
+    norm_rows = [_normalize_appointment_row(a) for a in appointments]
+    render_saas_table(
+        columns=_APPOINTMENT_TABLE_COLS,
+        rows=norm_rows,
+        empty_message=empty_message,
+        bold_keys={"reference_code"},
+        truncate_keys={"service_type", "customer_email"},
+        badge_key="status_display",
+        badge_map=_STATUS_BADGE_MAP,
+        title=title,
+        subtitle=subtitle,
+    )
+
+
+def _render_appointments_dataframe(appointments: List[Dict[str, Any]]) -> None:
+    """Render masked appointments dataframe inside a collapsed audit expander."""
+    if not appointments:
+        st.info("No appointment bookings recorded yet.")
+        return
+    df_apts = pd.DataFrame(appointments)
+    display_cols = [
+        "reference_code", "customer_name", "service_type",
+        "date", "time_slot", "status", "rescheduled_from",
+        "customer_phone", "customer_email", "created_at",
+    ]
+    avail = [c for c in display_cols if c in df_apts.columns]
+    st.dataframe(
+        df_apts[avail].rename(columns={
+            "reference_code": "Reference",
+            "customer_name": "Customer",
+            "service_type": "Service",
+            "date": "Date",
+            "time_slot": "Time (12h)",
+            "status": "Status",
+            "rescheduled_from": "Rescheduled From",
+            "customer_phone": "Phone (Masked)",
+            "customer_email": "Email (Masked)",
+            "created_at": "Booked At (PKT)",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
+def _render_calls_dataframe(call_logs: List[Dict[str, Any]], include_summary: bool = False) -> None:
+    """Render masked call logs dataframe inside a collapsed audit expander."""
+    if not call_logs:
+        st.info("No conversation interactions recorded yet.")
+        return
+    df_calls = pd.DataFrame(call_logs)
+    cols = (
+        ["id", "session_id", "interaction_type", "transcript", "summary", "escalated", "escalation_reason", "latency_ms", "created_at"]
+        if include_summary
+        else ["id", "session_id", "interaction_type", "transcript", "escalated", "latency_ms", "created_at"]
+    )
+    avail = [c for c in cols if c in df_calls.columns]
+    st.dataframe(
+        df_calls[avail].rename(columns={
+            "id": "ID",
+            "session_id": "Session",
+            "interaction_type": "Channel",
+            "transcript": "Transcript (PII Masked)",
+            "summary": "Summary",
+            "escalated": "Escalated",
+            "escalation_reason": "Escalation Reason",
+            "latency_ms": "Latency (ms)",
+            "created_at": "Timestamp (PKT)",
+        }),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+
 # =============================================================================
 # Page 1 — Overview
 # =============================================================================
@@ -1080,55 +1396,43 @@ def render_page_overview(db_path: str) -> None:
     with card_right:
         _render_ai_activity_card(recent_calls, recent_sec)
 
-    # Detailed masked telemetry tables (preserved for audit & test compatibility)
-    st.subheader("Recent Appointments Table")
-    if recent_apts:
-        df_apts = pd.DataFrame(recent_apts)
-        display_cols = [
-            "reference_code", "customer_name", "service_type",
-            "date", "time_slot", "status", "rescheduled_from",
-            "customer_phone", "customer_email", "created_at",
-        ]
-        avail = [c for c in display_cols if c in df_apts.columns]
-        st.dataframe(
-            df_apts[avail].rename(columns={
-                "reference_code": "Reference",
-                "customer_name": "Customer",
-                "service_type": "Service",
-                "date": "Date",
-                "time_slot": "Time (12h)",
-                "status": "Status",
-                "rescheduled_from": "Rescheduled From",
-                "customer_phone": "Phone (Masked)",
-                "customer_email": "Email (Masked)",
-                "created_at": "Booked At (PKT)",
-            }),
-            use_container_width=True,
-            hide_index=True,
-        )
-    else:
-        st.info("No appointment bookings recorded yet.")
+    # Overview -> Recent Appointments SaaS Table
+    _render_appointments_saas_table(
+        recent_apts,
+        title="Recent Appointments",
+        subtitle="Latest 5 bookings &middot; Masked PII &middot; PKT",
+        empty_message="No appointments yet.",
+    )
 
-    st.subheader("Recent Conversations Table")
-    if recent_calls:
-        df_calls = pd.DataFrame(recent_calls)
-        cols = ["id", "session_id", "interaction_type", "transcript", "escalated", "latency_ms", "created_at"]
-        avail = [c for c in cols if c in df_calls.columns]
-        st.dataframe(
-            df_calls[avail].rename(columns={
-                "id": "ID",
-                "session_id": "Session",
-                "interaction_type": "Channel",
-                "transcript": "Transcript (PII Masked)",
-                "escalated": "Escalated",
-                "latency_ms": "Latency (ms)",
-                "created_at": "Timestamp (PKT)",
-            }),
-            use_container_width=True,
-            hide_index=True,
+    # Audit Data Tables (SaaS HTML tables + collapsed st.dataframe for test/export compatibility)
+    with st.expander("Audit Data Tables (Masked Telemetry)", expanded=False):
+        _render_appointments_saas_table(
+            recent_apts,
+            title="Recent Appointments (Audit)",
+            subtitle="Masked PII &middot; PKT",
+            empty_message="No appointments yet.",
         )
-    else:
-        st.info("No conversation interactions recorded yet.")
+        render_saas_table(
+            columns=[
+                ("id", "ID"),
+                ("session_id", "Session"),
+                ("interaction_type", "Channel"),
+                ("transcript", "Transcript (PII Masked)"),
+                ("escalated", "Status"),
+                ("latency_ms", "Latency (ms)"),
+                ("created_at", "Timestamp (PKT)"),
+            ],
+            rows=recent_calls,
+            empty_message="No conversation interactions yet.",
+            bold_keys={"id", "session_id"},
+            truncate_keys={"transcript"},
+            badge_key="escalated",
+            badge_map=_ESCALATED_BADGE_MAP,
+            title="Recent Conversations (Audit)",
+            subtitle="Masked PII &middot; PKT",
+        )
+        _render_appointments_dataframe(recent_apts)
+        _render_calls_dataframe(recent_calls, include_summary=False)
 
 
 # =============================================================================
@@ -1137,22 +1441,23 @@ def render_page_overview(db_path: str) -> None:
 def render_page_appointments(db_path: str) -> None:
     st.caption("Filter, inspect, and track client appointments with automatic PII masking.")
 
-    col_filter_status, col_filter_date = st.columns([1, 2])
+    with st.container(border=True):
+        col_filter_status, col_filter_date = st.columns([1, 2])
 
-    with col_filter_status:
-        status_filter = st.selectbox(
-            "Status Filter",
-            options=["all", "booked", "canceled", "moved"],
-            index=0,
-            help="Select 'moved' to inspect rescheduled appointments.",
-        )
+        with col_filter_status:
+            status_filter = st.selectbox(
+                "Status Filter",
+                options=["all", "booked", "canceled", "moved"],
+                index=0,
+                help="Select 'moved' to inspect rescheduled appointments.",
+            )
 
-    with col_filter_date:
-        date_range = st.date_input(
-            "Date Range Filter",
-            value=[],
-            help="Filter by appointment date range.",
-        )
+        with col_filter_date:
+            date_range = st.date_input(
+                "Date Range Filter",
+                value=[],
+                help="Filter by appointment date range.",
+            )
 
     start_date_str: Optional[str] = None
     end_date_str: Optional[str] = None
@@ -1172,33 +1477,15 @@ def render_page_appointments(db_path: str) -> None:
         limit=200,
     )
 
-    if appointments:
-        df_apts = pd.DataFrame(appointments)
-        display_cols = [
-            "reference_code", "customer_name", "service_type",
-            "date", "time_slot", "status", "rescheduled_from",
-            "customer_phone", "customer_email", "created_at",
-        ]
-        avail = [c for c in display_cols if c in df_apts.columns]
-        st.dataframe(
-            df_apts[avail].rename(columns={
-                "reference_code": "Reference",
-                "customer_name": "Customer",
-                "service_type": "Service",
-                "date": "Date",
-                "time_slot": "Time (12h)",
-                "status": "Status",
-                "rescheduled_from": "Rescheduled From",
-                "customer_phone": "Phone (Masked)",
-                "customer_email": "Email (Masked)",
-                "created_at": "Booked At (PKT)",
-            }),
-            use_container_width=True,
-            hide_index=True,
-        )
-        st.caption(f"Showing up to {len(appointments)} appointment records (latest 200).")
-    else:
-        st.info("No appointments found matching the selected filter criteria.")
+    _render_appointments_saas_table(
+        appointments,
+        title="Appointments Table",
+        subtitle=f"Showing {len(appointments)} record(s) (latest 200)",
+        empty_message="No appointments found matching the selected filter criteria.",
+    )
+
+    with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
+        _render_appointments_dataframe(appointments)
 
 
 # =============================================================================
@@ -1209,31 +1496,30 @@ def render_page_conversations(db_path: str) -> None:
 
     call_logs = get_recent_call_logs(db_path, limit=200)
 
-    if call_logs:
-        df_calls = pd.DataFrame(call_logs)
-        cols = [
-            "id", "session_id", "interaction_type", "transcript",
-            "summary", "escalated", "escalation_reason", "latency_ms", "created_at",
-        ]
-        avail = [c for c in cols if c in df_calls.columns]
-        st.dataframe(
-            df_calls[avail].rename(columns={
-                "id": "ID",
-                "session_id": "Session",
-                "interaction_type": "Channel",
-                "transcript": "Transcript (PII Masked)",
-                "summary": "Summary",
-                "escalated": "Escalated",
-                "escalation_reason": "Escalation Reason",
-                "latency_ms": "Latency (ms)",
-                "created_at": "Timestamp (PKT)",
-            }),
-            use_container_width=True,
-            hide_index=True,
-        )
-        st.caption(f"Showing {len(call_logs)} recent conversation logs (latest 200).")
-    else:
-        st.info("No conversation interactions recorded yet.")
+    conv_cols: List[tuple[str, str]] = [
+        ("id", "ID"),
+        ("session_id", "Session"),
+        ("interaction_type", "Channel"),
+        ("summary", "Summary"),
+        ("escalated", "Status"),
+        ("escalation_reason", "Escalation Reason"),
+        ("latency_ms", "Latency (ms)"),
+        ("created_at", "Timestamp (PKT)"),
+    ]
+    render_saas_table(
+        columns=conv_cols,
+        rows=call_logs,
+        empty_message="No conversation interactions recorded yet.",
+        bold_keys={"id", "session_id"},
+        truncate_keys={"summary", "escalation_reason"},
+        badge_key="escalated",
+        badge_map=_ESCALATED_BADGE_MAP,
+        title="Recent Conversations & Call Logs",
+        subtitle=f"Showing {len(call_logs)} interaction(s) (latest 200)",
+    )
+
+    with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
+        _render_calls_dataframe(call_logs, include_summary=True)
 
 
 # =============================================================================
@@ -1246,95 +1532,167 @@ def render_page_security_logs(db_path: str) -> None:
 
     with tab_sec:
         sec_events = get_recent_security_events(db_path, limit=200)
-        if sec_events:
-            df_sec = pd.DataFrame(sec_events)
-            cols = ["id", "session_id", "ip", "event_type", "detail", "created_at"]
-            avail = [c for c in cols if c in df_sec.columns]
-            st.dataframe(
-                df_sec[avail].rename(columns={
-                    "id": "ID",
-                    "session_id": "Session",
-                    "ip": "IP Address",
-                    "event_type": "Event Type",
-                    "detail": "Detail (PII Masked)",
-                    "created_at": "Timestamp (PKT)",
-                }),
-                use_container_width=True,
-                hide_index=True,
-            )
-            st.caption(f"Showing {len(sec_events)} security audit events (latest 200).")
-        else:
-            st.info("No security events recorded yet.")
+        sec_cols: List[tuple[str, str]] = [
+            ("id", "ID"),
+            ("session_id", "Session"),
+            ("ip", "IP Address"),
+            ("event_type", "Event Type"),
+            ("detail", "Detail (PII Masked)"),
+            ("created_at", "Timestamp (PKT)"),
+        ]
+        render_saas_table(
+            columns=sec_cols,
+            rows=sec_events,
+            empty_message="No security events recorded yet.",
+            bold_keys={"id", "event_type"},
+            truncate_keys={"detail"},
+            title="Security Events & Audit Log",
+            subtitle=f"Showing {len(sec_events)} event(s) (latest 200)",
+        )
+
+        with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
+            if sec_events:
+                df_sec = pd.DataFrame(sec_events)
+                cols = ["id", "session_id", "ip", "event_type", "detail", "created_at"]
+                avail = [c for c in cols if c in df_sec.columns]
+                st.dataframe(
+                    df_sec[avail].rename(columns={
+                        "id": "ID",
+                        "session_id": "Session",
+                        "ip": "IP Address",
+                        "event_type": "Event Type",
+                        "detail": "Detail (PII Masked)",
+                        "created_at": "Timestamp (PKT)",
+                    }),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info("No security events recorded yet.")
 
     with tab_calls:
         call_logs = get_recent_call_logs(db_path, limit=200)
-        if call_logs:
-            df_calls = pd.DataFrame(call_logs)
-            cols = ["id", "session_id", "interaction_type", "transcript", "escalated", "latency_ms", "created_at"]
-            avail = [c for c in cols if c in df_calls.columns]
-            st.dataframe(
-                df_calls[avail].rename(columns={
-                    "id": "ID",
-                    "session_id": "Session",
-                    "interaction_type": "Channel",
-                    "transcript": "Transcript (PII Masked)",
-                    "escalated": "Escalated",
-                    "latency_ms": "Latency (ms)",
-                    "created_at": "Timestamp (PKT)",
-                }),
-                use_container_width=True,
-                hide_index=True,
-            )
-            st.caption(f"Showing {len(call_logs)} conversation interaction logs (latest 200).")
-        else:
-            st.info("No conversation interactions recorded yet.")
+        act_cols: List[tuple[str, str]] = [
+            ("id", "ID"),
+            ("session_id", "Session"),
+            ("interaction_type", "Channel"),
+            ("transcript", "Transcript (PII Masked)"),
+            ("escalated", "Status"),
+            ("latency_ms", "Latency (ms)"),
+            ("created_at", "Timestamp (PKT)"),
+        ]
+        render_saas_table(
+            columns=act_cols,
+            rows=call_logs,
+            empty_message="No conversation interactions recorded yet.",
+            bold_keys={"id", "session_id"},
+            truncate_keys={"transcript"},
+            badge_key="escalated",
+            badge_map=_ESCALATED_BADGE_MAP,
+            title="Interaction Activity Logs",
+            subtitle=f"Showing {len(call_logs)} interaction(s) (latest 200)",
+        )
+
+        with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
+            _render_calls_dataframe(call_logs, include_summary=False)
 
 
 # =============================================================================
 # Page 5 — Settings
 # =============================================================================
+def _render_settings_card(title: str, subtitle: str, rows: List[tuple[str, str]]) -> None:
+    """Render a structured SaaS settings card with full HTML escaping."""
+    rows_html = "".join(
+        f"<div class='apex-list-row'>"
+        f"  <span style='font-size:0.86rem; color:{_MUTED}; font-weight:500;'>{html.escape(k)}</span>"
+        f"  <span style='font-size:0.86rem; color:{_TEXT}; font-weight:600; text-align:right;'>{html.escape(v)}</span>"
+        f"</div>"
+        for k, v in rows
+    )
+    st.markdown(
+        f"""
+        <div class="apex-card">
+          <div class="apex-card-header">
+            <div class="apex-card-heading">{html.escape(title)}</div>
+            <div class="apex-card-sub">{html.escape(subtitle)}</div>
+          </div>
+          {rows_html}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def render_page_settings(db_path: str) -> None:
-    st.caption("Read-only operational status, database integrity, and telemetry metadata.")
+    st.caption("Read-only operational configuration, policy limits, timezone settings, and evaluation status.")
+
+    db_name = Path(db_path).name
+    db_ok = check_db_connected(db_path)
+
+    ttl_minutes = SESSION_IDLE_TTL_SECONDS // 60
+    max_audio_mb = MAX_AUDIO_BYTES // (1024 * 1024)
+    rate_window_s = int(rate_limiter.window_seconds)
+    verif_window_min = int(verification_lockout.window_seconds // 60)
+
+    eval_report_file = Path("evaluation/eval_report.json")
+    if eval_report_file.is_file():
+        try:
+            with open(eval_report_file, "r", encoding="utf-8") as f:
+                eval_data = json.load(f)
+            eval_rows = [
+                ("Report Status", "Available"),
+                ("Evaluation Mode", str(eval_data.get("mode", "offline")).upper()),
+                ("Benchmark Pass Rate", f"{eval_data.get('pass_rate', 0.0)}%"),
+                ("Recorded Timestamp", f"{str(eval_data.get('date', 'Unknown'))[:19]} UTC"),
+            ]
+        except Exception:
+            eval_rows = [("Report Status", "File error")]
+    else:
+        eval_rows = [("Report Status", "No evaluation report yet")]
+
+    _, pkt_date, pkt_time = _pkt_greeting_and_date()
 
     col1, col2 = st.columns(2)
-
     with col1:
-        st.subheader("Security Configuration")
-        admin_configured = bool(os.getenv("ADMIN_PASSWORD", "").strip())
-        st.write(f"**Admin Password Configured:** {'Yes (Active)' if admin_configured else 'No (Unset)'}")
-
-        groq_configured = bool(os.getenv("GROQ_API_KEY", "").strip())
-        st.write(f"**Groq API Key Configured:** {'Yes (Configured)' if groq_configured else 'No (Unset)'}")
-
-        st.subheader("Database Connectivity")
-        path_obj = Path(db_path).resolve()
-        db_ok = check_db_connected(db_path)
-        st.write(f"**Database Readable (RO):** {'Yes' if db_ok else 'No'}")
-        st.write(f"**Access Mode:** `file:{path_obj.name}?mode=ro` (Strict Read-Only)")
+        _render_settings_card(
+            "System & Database",
+            "Read-Only SQLite",
+            [
+                ("Database File", db_name),
+                ("Access Mode", "Strict Read-Only (?mode=ro)"),
+                ("Connection Check", "Connected" if db_ok else "Unavailable"),
+            ],
+        )
+        _render_settings_card(
+            "Display & Timezone",
+            "Formatting",
+            [
+                ("Display Timezone", "Asia/Karachi (PKT, UTC+5)"),
+                ("Time Format", "12-hour AM/PM"),
+                ("Dashboard Refreshed", f"{pkt_date} {pkt_time}"),
+            ],
+        )
 
     with col2:
-        st.subheader("Evaluation Benchmark")
-        eval_report_file = Path("evaluation/eval_report.json")
-        if eval_report_file.is_file():
-            try:
-                with open(eval_report_file, "r", encoding="utf-8") as f:
-                    eval_data = json.load(f)
-                mode_str = str(eval_data.get("mode", "offline")).upper()
-                date_str = str(eval_data.get("date", "Unknown"))[:19]
-                st.write(f"**Report Status:** Available (Mode: `{mode_str}`)")
-                st.write(f"**Report Timestamp:** `{date_str} UTC`")
-                st.write(f"**Benchmark Pass Rate:** `{eval_data.get('pass_rate', 0.0)}%`")
-            except Exception:
-                st.write("**Report Status:** File error")
-        else:
-            st.write("**Report Status:** Not generated yet")
+        _render_settings_card(
+            "Session & Security Policy",
+            "Active Runtime Constants",
+            [
+                ("Admin Login Lockout", f"{LOGIN_MAX_ATTEMPTS} failed attempts / {int(LOGIN_LOCKOUT_SECONDS)}s"),
+                ("Verification Lockout", f"{verification_lockout.max_failures} failures / {verif_window_min} min"),
+                ("Rate Limit (IP / Session)", f"{rate_limiter.ip_limit} / {rate_limiter.session_limit} req per {rate_window_s}s"),
+                ("Session Idle Expiry", f"{ttl_minutes} min ({SESSION_MAX_MESSAGES} msg window)"),
+                ("Max Audio Upload Size", f"{max_audio_mb} MB"),
+            ],
+        )
+        _render_settings_card(
+            "Evaluation",
+            "Benchmark Suite",
+            eval_rows,
+        )
 
-        st.subheader("Telemetry Diagnostics")
-        _, pkt_date, pkt_time = _pkt_greeting_and_date()
-        st.write(f"**Dashboard Refreshed:** `{pkt_date} {pkt_time}`")
-
-        if st.button("Refresh Telemetry", use_container_width=True):
-            st.rerun()
+    if st.button("Refresh Telemetry", use_container_width=True):
+        st.rerun()
 
 
 if __name__ == "__main__":

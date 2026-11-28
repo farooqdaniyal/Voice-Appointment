@@ -198,13 +198,9 @@ def _extract_provided_contacts(user_messages: Optional[List[str]]) -> Tuple[bool
         return False, False
     combined = "\n".join(m for m in user_messages if m)
     has_email = bool(_USER_EMAIL_RE.search(combined))
-    # Remove ISO dates (YYYY-MM-DD) and times (HH:MM) so dates like 2026-12-02
-    # are never misclassified as 8-digit phone numbers.
-    phone_scan = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", combined)
-    phone_scan = re.sub(r"\b\d{1,2}:\d{2}(?:\s*[AP]M)?\b", " ", phone_scan, flags=re.IGNORECASE)
     has_phone = any(
         7 <= len(re.sub(r"\D", "", m.group(0))) <= 15
-        for m in _USER_PHONE_RE.finditer(phone_scan)
+        for m in _USER_PHONE_RE.finditer(combined)
     )
     return has_phone, has_email
 
@@ -292,18 +288,15 @@ def _deduplicate_reply(text: str, user_messages: Optional[List[str]] = None) -> 
     seen_apt_codes: Set[str] = set()
     has_confirmed_summary = False
     has_asked_question = False
-    did_strip_premature = False
 
     for unit in raw_units:
         # 1. Strip / discard sentences containing placeholder patterns
         if PLACEHOLDER_REGEX.search(unit):
-            did_strip_premature = True
             continue
 
         # 1b. Strip premature booking confirmation prompts when contact info is missing
         # or when placeholder blanks appeared in the same reply.
         if strip_premature_confirm and _PREMATURE_CONFIRM_RE.search(unit):
-            did_strip_premature = True
             continue
 
         # 2. Check for duplicate APT reference code or repeat confirmation sentence
@@ -369,14 +362,14 @@ def _deduplicate_reply(text: str, user_messages: Optional[List[str]] = None) -> 
             break
 
     if not kept_units:
-        if strip_premature_confirm and did_strip_premature:
+        if strip_premature_confirm:
             return _missing_contact_prompt(
                 has_phone if user_messages is not None else False,
                 has_email if user_messages is not None else False,
             )
         return text
 
-    if strip_premature_confirm and did_strip_premature:
+    if strip_premature_confirm:
         joined = " ".join(kept_units)
         asks_contact = bool(
             re.search(r"\b(?:phone|number|email|contact)\b", joined, re.IGNORECASE)
@@ -521,6 +514,10 @@ RULES & BEHAVIOR:
 # ==============================================================================
 # Agent Implementation
 # ==============================================================================
+SESSION_IDLE_TTL_SECONDS = 1800
+SESSION_MAX_MESSAGES = 20
+
+
 class Agent:
     """
     Enterprise Appointment & Support Agent managing multi-turn conversations,
@@ -551,8 +548,12 @@ class Agent:
         """Prune expired sessions (>30m) and retrieve/create session messages."""
         now = time.time()
         with self.lock:
-            # Evict sessions idle for >30 minutes (1800s)
-            expired = [sid for sid, data in self.sessions.items() if now - data["last_active"] > 1800]
+            # Evict sessions idle for >30 minutes (SESSION_IDLE_TTL_SECONDS)
+            expired = [
+                sid
+                for sid, data in self.sessions.items()
+                if now - data["last_active"] > SESSION_IDLE_TTL_SECONDS
+            ]
             for sid in expired:
                 del self.sessions[sid]
 
@@ -567,11 +568,11 @@ class Agent:
             return self.sessions[session_id]["messages"]
 
     def _save_session(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
-        """Store capped messages (last 20) with updated activity timestamp."""
+        """Store capped messages (last SESSION_MAX_MESSAGES) with updated activity timestamp."""
         with self.lock:
             if session_id in self.sessions:
-                # Keep last 20 messages to maintain bounded context window
-                self.sessions[session_id]["messages"] = messages[-20:]
+                # Keep last SESSION_MAX_MESSAGES messages to maintain bounded context window
+                self.sessions[session_id]["messages"] = messages[-SESSION_MAX_MESSAGES:]
                 self.sessions[session_id]["last_active"] = time.time()
 
     # --------------------------------------------------------------------------
