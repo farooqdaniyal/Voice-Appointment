@@ -20,7 +20,15 @@ import re
 from typing import Any, List, Optional
 import pytest
 
-from app.agent import Agent, _deduplicate_reply, mask_pii_in_text, run_agent
+from app.agent import (
+    Agent,
+    UNVERIFIED_ESCALATION_REPLY,
+    _deduplicate_reply,
+    _strip_reasoning_leak,
+    _user_cannot_verify,
+    mask_pii_in_text,
+    run_agent,
+)
 from app.database import get_db, init_db
 
 
@@ -918,3 +926,100 @@ def test_agent_blocks_premature_confirmation_when_phone_or_email_missing(temp_db
         user_text="My phone is 03001234567 and email is alice@example.com.",
     )
     assert "Please confirm (yes/no)" in r2["reply"]
+
+
+def test_strip_reasoning_leak_removes_meta_and_keeps_legitimate_refusal():
+    """Exact leaked reasoning is stripped while adjacent legitimate refusal is preserved."""
+    leaked = (
+        "We need to respond appropriately. "
+        "The user says they have no number and email. "
+        "According to policy, we cannot cancel without verification. "
+        "I'm sorry, I cannot cancel a booking without verifying your phone number or email."
+    )
+    cleaned = _strip_reasoning_leak(leaked)
+    assert "We need to respond" not in cleaned
+    assert "The user says" not in cleaned
+    assert "According to policy" not in cleaned
+    assert cleaned == "I'm sorry, I cannot cancel a booking without verifying your phone number or email."
+
+
+def test_strip_reasoning_leak_preserves_legitimate_verification_prompt():
+    """False-positive guard: customer-facing 'We need your phone number...' must not be removed."""
+    legit = "We need your phone number or email to verify your booking."
+    assert _strip_reasoning_leak(legit) == legit
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("I don't have a phone number or email", True),
+        ("no number and no email", True),
+        ("mere pas number nahi hai", True),
+        ("email nahi hai", True),
+        ("dono nahi hain", True),
+        ("my number is 03001234567", False),
+        ("my email is alice@example.com", False),
+        ("I want to cancel my appointment", False),
+    ],
+)
+def test_user_cannot_verify_detection(text: str, expected: bool):
+    """_user_cannot_verify detects English and Roman Urdu unverified states without false positives."""
+    assert _user_cannot_verify(text) is expected
+
+
+def test_unverified_cancel_skips_llm_escalates_and_logs(temp_db):
+    """
+    End-to-end: user saying they have no phone/email during cancellation receives the fixed reply,
+    Groq client is NOT called, call_logs records escalated=1 with no raw PII, and no cancel_appointment occurs.
+    """
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="session-unverified-cancel",
+        user_text="I want to cancel my appointment, but I don't have a phone number or email.",
+    )
+
+    assert res["reply"] == UNVERIFIED_ESCALATION_REPLY
+    assert res["escalated"] is True
+    assert res["tool_calls"] == []
+    assert len(client.recorded_calls) == 0
+
+    with get_db(temp_db) as conn:
+        row = conn.execute(
+            "SELECT escalated, escalation_reason, transcript FROM call_logs WHERE session_id = ?",
+            ("session-unverified-cancel",),
+        ).fetchone()
+    assert row is not None
+    assert row["escalated"] == 1
+    assert "verification" in row["escalation_reason"].lower()
+    assert "@" not in row["transcript"]
+
+
+def test_session_memory_stores_cleaned_reply_not_leaked_reasoning(temp_db):
+    """Stored session history must contain the sanitized reply, never leaked internal reasoning."""
+    leaked_reply = (
+        "We need to respond appropriately. The user wants to check slots. "
+        "According to policy, I will ask for the date. "
+        "Which date would you like to book?"
+    )
+    client = FakeGroqClient([FakeCompletionResponse(content=leaked_reply)])
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="session-leak-memory",
+        user_text="I want to book an appointment.",
+    )
+
+    assert "We need to respond" not in res["reply"]
+    assert "The user wants" not in res["reply"]
+    assert "According to policy" not in res["reply"]
+    assert "Which date would you like to book?" in res["reply"]
+
+    stored_msgs = agent.sessions["session-leak-memory"]["messages"]
+    assistant_msgs = [m["content"] for m in stored_msgs if m.get("role") == "assistant"]
+    assert len(assistant_msgs) == 1
+    assert "We need to respond" not in assistant_msgs[0]
+    assert "The user wants" not in assistant_msgs[0]
+    assert "According to policy" not in assistant_msgs[0]
+    assert "Which date would you like to book?" in assistant_msgs[0]
