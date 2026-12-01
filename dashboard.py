@@ -3,6 +3,8 @@ Apex AI Solutions — Operations Control Center
 Warm Cream + Orange SaaS Admin Dashboard (Strict Read-Only Mode)
 """
 
+import base64
+from functools import lru_cache
 import html
 import json
 import os
@@ -42,7 +44,7 @@ load_dotenv()
 LOGIN_MAX_ATTEMPTS = 5
 LOGIN_LOCKOUT_SECONDS = 60.0
 
-# Insecure placeholder passwords that must be rejected
+# Insecure placeholder passwords and emails that must be rejected
 DISALLOWED_ADMIN_PASSWORDS = {
     "",
     "admin_secure_password_change_me",
@@ -50,6 +52,13 @@ DISALLOWED_ADMIN_PASSWORDS = {
     "admin",
     "password",
     "123456",
+}
+
+DISALLOWED_ADMIN_EMAILS = {
+    "",
+    "admin@example.com",
+    "changeme",
+    "admin@admin.com",
 }
 
 # ─── Design tokens (mirrored from CSS custom properties) ──────────────────────
@@ -732,10 +741,308 @@ def _pkt_greeting_and_date() -> tuple[str, str, str]:
 
 
 # =============================================================================
-# Auth Gate
+# Auth Gate (Warm Cream / Peach + Orange Split-Screen)
 # =============================================================================
-def render_login_gate(configured_admin_pw: str) -> None:
-    """Authentication Gate with Brute-Force Rate Limiting."""
+_ICON_MAIL = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
+    "fill='none' stroke='%23C2410C' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E"
+    "%3Crect x='2' y='4' width='20' height='16' rx='2'/%3E"
+    "%3Cpath d='m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7'/%3E%3C/svg%3E"
+)
+_ICON_LOCK = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
+    "fill='none' stroke='%23C2410C' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E"
+    "%3Crect x='3' y='11' width='18' height='11' rx='2'/%3E"
+    "%3Cpath d='M7 11V7a5 5 0 0 1 10 0v4'/%3E%3C/svg%3E"
+)
+
+
+@lru_cache(maxsize=1)
+def _get_login_bg_data_uri() -> Optional[str]:
+    """Read and base64-encode assets/login-bg.jpg once if it exists and is <= 700 KB."""
+    bg_file = Path(__file__).parent / "assets" / "login-bg.jpg"
+    try:
+        if bg_file.is_file() and bg_file.stat().st_size <= 700 * 1024:
+            encoded = base64.b64encode(bg_file.read_bytes()).decode("ascii")
+            return f"data:image/jpeg;base64,{encoded}"
+    except Exception:
+        return None
+    return None
+
+
+def _login_background_css() -> str:
+    """Return full-page warm cream/peach background CSS, optionally with cached assets/login-bg.jpg."""
+    data_uri = _get_login_bg_data_uri()
+    if data_uri:
+        return (
+            "background-image: linear-gradient(120deg, rgba(255,253,249,0.72) 0%, "
+            "rgba(253,246,238,0.62) 55%, rgba(253,226,196,0.68) 100%), "
+            f"url('{data_uri}'); "
+            "background-size: cover; background-position: center; background-repeat: no-repeat;"
+        )
+    base_grad = (
+        f"radial-gradient(circle at 12% 18%, rgba(249, 115, 22, 0.14), transparent 42%), "
+        f"radial-gradient(circle at 88% 82%, rgba(255, 237, 213, 0.9), transparent 48%), "
+        f"linear-gradient(135deg, {_BG} 0%, {_BG_SOFT} 55%, {_PEACH} 100%)"
+    )
+    return f"background: {base_grad};"
+
+
+def _apply_login_css() -> None:
+    """Inject logged-out split-screen CSS without leaking into authenticated views."""
+    bg_rule = _login_background_css()
+    st.markdown(
+        f"""
+        <style>
+        /* Hide Streamlit chrome only while logged out */
+        section[data-testid="stSidebar"],
+        header[data-testid="stHeader"],
+        [data-testid="stToolbar"],
+        #MainMenu,
+        footer {{
+            display: none !important;
+        }}
+
+        [data-testid="stAppViewContainer"] {{
+            {bg_rule}
+            min-height: 100vh;
+        }}
+
+        [data-testid="stMainBlockContainer"] {{
+            max-width: 1120px !important;
+            padding-top: 1.5rem !important;
+            padding-bottom: 2rem !important;
+        }}
+
+        /* Visually keep st.title("Ops Authentication") accessible to screen readers & AppTest */
+        div[data-testid="stHeading"]:has(#ops-authentication),
+        div[data-testid="stHeadingWithActionElements"]:has(#ops-authentication) {{
+            position: absolute !important;
+            width: 1px !important;
+            height: 1px !important;
+            padding: 0 !important;
+            margin: -1px !important;
+            overflow: hidden !important;
+            clip: rect(0, 0, 0, 0) !important;
+            white-space: nowrap !important;
+            border: 0 !important;
+        }}
+
+        .apex-login-topbar {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+            margin-bottom: 2rem;
+            padding-bottom: 1rem;
+            border-bottom: 1px solid {_BORDER};
+        }}
+
+        .apex-login-brand {{
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }}
+
+        .apex-login-badge {{
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            background: {_CARD};
+            border: 1px solid {_BORDER};
+            color: {_TEXT};
+            border-radius: 999px;
+            padding: 6px 14px;
+            font-size: 0.82rem;
+            font-weight: 600;
+            box-shadow: 0 2px 8px rgba(249, 115, 22, 0.06);
+        }}
+
+        .apex-login-left {{
+            padding: 1rem 1rem 1rem 0;
+        }}
+
+        .apex-login-heading {{
+            font-size: 2.35rem;
+            font-weight: 800;
+            line-height: 1.15;
+            color: {_TEXT};
+            margin-bottom: 0.75rem;
+            letter-spacing: -0.02em;
+        }}
+
+        .apex-login-heading span {{
+            color: {_ORANGE_DARK};
+        }}
+
+        .apex-login-sub {{
+            font-size: 1.02rem;
+            color: {_MUTED};
+            margin-bottom: 1.25rem;
+        }}
+
+        .apex-login-divider {{
+            width: 64px;
+            height: 4px;
+            border-radius: 999px;
+            background: linear-gradient(90deg, {_ORANGE}, {_PEACH});
+            margin-bottom: 1.5rem;
+        }}
+
+        .apex-login-feature {{
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 10px 14px;
+            margin-bottom: 10px;
+            background: rgba(255, 255, 255, 0.75);
+            border: 1px solid {_BORDER};
+            border-radius: 14px;
+            color: {_TEXT};
+            font-size: 0.94rem;
+            font-weight: 500;
+        }}
+
+        .apex-login-feature-icon {{
+            width: 34px;
+            height: 34px;
+            border-radius: 10px;
+            background: {_PEACH};
+            color: {_ORANGE_DARK};
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }}
+
+        /* Right panel white rounded card */
+        div[data-testid="stForm"] {{
+            background: {_CARD} !important;
+            border: 1px solid {_BORDER} !important;
+            border-radius: 18px !important;
+            padding: 1.75rem 1.75rem 1.5rem !important;
+            box-shadow: 0 12px 32px rgba(249, 115, 22, 0.10) !important;
+        }}
+
+        /* Real <label> icons for Email & Password */
+        [data-testid="stForm"] [data-testid="stTextInput"]:has(input[aria-label="Email"]) label p::before,
+        [data-testid="stForm"] [data-testid="stTextInput"]:has(input[aria-label="Password"]) label p::before {{
+            content: "";
+            display: inline-block;
+            width: 14px;
+            height: 14px;
+            margin-right: 7px;
+            vertical-align: -2px;
+            background-size: contain;
+            background-repeat: no-repeat;
+        }}
+
+        [data-testid="stForm"] [data-testid="stTextInput"]:has(input[aria-label="Email"]) label p::before {{
+            background-image: url("{_ICON_MAIL}");
+        }}
+
+        [data-testid="stForm"] [data-testid="stTextInput"]:has(input[aria-label="Password"]) label p::before {{
+            background-image: url("{_ICON_LOCK}");
+        }}
+
+        /* Input container styling */
+        [data-testid="stTextInput"] [data-baseweb="input"] {{
+            background: {_CARD} !important;
+            border: 1px solid #E5D5C3 !important;
+            border-radius: 10px !important;
+            box-shadow: none !important;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease !important;
+        }}
+
+        [data-testid="stTextInput"] [data-baseweb="input"]:focus-within {{
+            border-color: {_ORANGE} !important;
+            box-shadow: 0 0 0 3px rgba(249, 115, 22, 0.18) !important;
+        }}
+
+        [data-testid="stTextInput"] input {{
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+        }}
+
+        /* Password eye toggle button */
+        [data-testid="stTextInput"] button {{
+            background: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            color: #64748B !important;
+            padding: 0 10px !important;
+            min-height: auto !important;
+        }}
+
+        [data-testid="stTextInput"] button:hover {{
+            color: #C2410C !important;
+            background: rgba(249, 115, 22, 0.08) !important;
+            border-radius: 6px !important;
+        }}
+
+        [data-testid="stTextInput"] button:focus-visible {{
+            outline: 2px solid {_ORANGE} !important;
+            outline-offset: 2px !important;
+            border-radius: 6px !important;
+        }}
+
+        [data-testid="stTextInput"] button svg {{
+            width: 18px !important;
+            height: 18px !important;
+        }}
+
+        /* Full-width #F97316 Sign In submit button ONLY (with dark #1E293B text) */
+        [data-testid="stFormSubmitButton"] button {{
+            background-color: {_ORANGE} !important;
+            color: {_TEXT} !important;
+            border: 1px solid #EA580C !important;
+            border-radius: 12px !important;
+            font-weight: 700 !important;
+            padding: 0.65rem 1rem !important;
+            width: 100% !important;
+            transition: background-color 0.15s ease, box-shadow 0.15s ease !important;
+        }}
+
+        [data-testid="stFormSubmitButton"] button:hover {{
+            background-color: #EA580C !important;
+            color: {_TEXT} !important;
+        }}
+
+        [data-testid="stFormSubmitButton"] button:focus-visible {{
+            outline: 3px solid {_ORANGE_DARK} !important;
+            outline-offset: 2px !important;
+        }}
+
+        .apex-login-footer {{
+            margin-top: 2.25rem;
+            padding-top: 1rem;
+            border-top: 1px solid {_BORDER};
+            text-align: center;
+            color: {_MUTED};
+            font-size: 0.82rem;
+        }}
+
+        @media (max-width: 768px) {{
+            .apex-login-heading {{
+                font-size: 1.85rem;
+            }}
+            .apex-login-left {{
+                padding: 0 0 1rem 0;
+            }}
+            div[data-testid="stForm"] {{
+                padding: 1.25rem !important;
+            }}
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_login_gate(configured_admin_email: str, configured_admin_pw: str) -> None:
+    """Authentication Gate with Email + Password and Brute-Force Rate Limiting."""
     if "authenticated" not in st.session_state:
         st.session_state["authenticated"] = False
     if "failed_login_attempts" not in st.session_state:
@@ -746,36 +1053,87 @@ def render_login_gate(configured_admin_pw: str) -> None:
     if st.session_state["authenticated"]:
         return
 
-    _, col_center, _ = st.columns([1, 2, 1])
-    with col_center:
-        st.markdown("<br><br>", unsafe_allow_html=True)
+    _apply_login_css()
 
+    # Accessible st.title preserved for tests (visually hidden via sr-only CSS)
+    st.title("Ops Authentication")
+
+    # Top bar
+    st.markdown(
+        f"""
+        <div class="apex-login-topbar">
+          <div class="apex-login-brand">
+            <div style="width:40px; height:40px; border-radius:11px; background:{_ORANGE};
+                        display:flex; align-items:center; justify-content:center; flex-shrink:0;
+                        box-shadow:0 4px 12px rgba(249,115,22,0.22);">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="white"
+                   stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 4L4 20h16L12 4z"/>
+                <line x1="7" y1="14" x2="17" y2="14"/>
+              </svg>
+            </div>
+            <div>
+              <div style="font-weight:700; font-size:1rem; color:{_TEXT};">Apex AI Solutions</div>
+              <div style="font-size:0.78rem; color:{_MUTED};">Operations Control Center</div>
+            </div>
+          </div>
+          <div class="apex-login-badge">
+            <span style="width:8px; height:8px; border-radius:50%; background:{_SUCCESS}; display:inline-block;"></span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="{_ORANGE_DARK}"
+                 stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+            <span>Secure Access</span>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    col_left, col_right = st.columns([1.15, 1], gap="large")
+
+    with col_left:
         st.markdown(
             f"""
-            <div style="text-align:center; margin-bottom:1.5rem;">
-              <div style="display:inline-flex; align-items:center; justify-content:center;
-                          width:52px; height:52px; border-radius:14px;
-                          background:{_ORANGE}; margin-bottom:0.75rem;">
-                <svg width="26" height="26" viewBox="0 0 24 24" fill="none"
-                     stroke="white" stroke-width="2.5"
-                     stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M12 4L4 20h16L12 4z"/>
-                  <line x1="7" y1="14" x2="17" y2="14"/>
-                </svg>
+            <div class="apex-login-left">
+              <div class="apex-login-heading">Ops <span>Authentication</span></div>
+              <div class="apex-login-sub">Secure access for authorized personnel</div>
+              <div class="apex-login-divider"></div>
+              <div class="apex-login-feature">
+                <span class="apex-login-feature-icon">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/>
+                  </svg>
+                </span>
+                <span>Read-only telemetry</span>
+              </div>
+              <div class="apex-login-feature">
+                <span class="apex-login-feature-icon">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/>
+                    <circle cx="12" cy="12" r="3"/>
+                  </svg>
+                </span>
+                <span>Masked customer data</span>
+              </div>
+              <div class="apex-login-feature">
+                <span class="apex-login-feature-icon">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="11" width="18" height="11" rx="2"/>
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                  </svg>
+                </span>
+                <span>Login lockout protection</span>
               </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
 
-        # Title — kept identical to what tests assert
-        st.title("Ops Authentication")
-
-        st.markdown(
-            "Please authenticate with the administrator password to access "
-            "live telemetry and appointment operations."
-        )
-
+    with col_right:
         # Brute-force lockout check
         now = time.time()
         lockout_expiry = float(st.session_state.get("lockout_until", 0.0))
@@ -788,15 +1146,61 @@ def render_login_gate(configured_admin_pw: str) -> None:
             st.stop()
 
         with st.form("login_form"):
+            st.markdown(
+                f"""
+                <div style="text-align:center; margin-bottom:1rem;">
+                  <div style="display:inline-flex; align-items:center; justify-content:center;
+                              width:48px; height:48px; border-radius:14px; background:{_ORANGE};
+                              margin-bottom:0.65rem; box-shadow:0 4px 12px rgba(249,115,22,0.22);">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white"
+                         stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M12 4L4 20h16L12 4z"/>
+                      <line x1="7" y1="14" x2="17" y2="14"/>
+                    </svg>
+                  </div>
+                  <div style="font-size:1.3rem; font-weight:700; color:{_TEXT};">Ops Authentication</div>
+                  <div style="font-size:0.84rem; color:{_MUTED}; margin-top:2px;">
+                    Sign in with your administrator email and password
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            entered_email = st.text_input(
+                "Email",
+                placeholder="Enter admin email...",
+            )
             entered_pw = st.text_input(
-                "Admin Password",
+                "Password",
                 type="password",
                 placeholder="Enter admin password...",
             )
             submitted = st.form_submit_button("Sign In", use_container_width=True)
 
+            st.markdown(
+                f"""
+                <div style="display:flex; align-items:center; justify-content:center; gap:6px;
+                            margin-top:0.75rem; font-size:0.78rem; color:{_MUTED};">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                       stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="11" width="18" height="11" rx="2"/>
+                    <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                  </svg>
+                  <span>Authorized personnel only</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
             if submitted:
-                if entered_pw and secrets.compare_digest(entered_pw.strip(), configured_admin_pw):
+                norm_email = (entered_email or "").strip().lower()
+                norm_pw = (entered_pw or "").strip()
+                # Evaluate both comparisons unconditionally to prevent timing leaks
+                email_ok = secrets.compare_digest(norm_email, configured_admin_email)
+                pw_ok = secrets.compare_digest(norm_pw, configured_admin_pw)
+
+                if norm_email and norm_pw and email_ok and pw_ok:
                     st.session_state["authenticated"] = True
                     st.session_state["failed_login_attempts"] = 0
                     st.session_state["lockout_until"] = 0.0
@@ -813,10 +1217,17 @@ def render_login_gate(configured_admin_pw: str) -> None:
                             f"Too many failed attempts. Login form is locked for {int(LOGIN_LOCKOUT_SECONDS)} seconds."
                         )
                     else:
-                        remaining_attempts = LOGIN_MAX_ATTEMPTS - attempts
-                        st.error(
-                            f"Invalid administrator password. ({remaining_attempts} attempt(s) remaining)"
-                        )
+                        st.error("Invalid email or password.")
+
+    current_year = html.escape(str(datetime.now().year))
+    st.markdown(
+        f"""
+        <div class="apex-login-footer">
+          © {current_year} Apex AI Solutions
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
     st.stop()
 
 
@@ -864,7 +1275,7 @@ def _render_sidebar(db_path: str) -> str:
           </div>
           <div style="min-width:0;">
             <div style="font-weight:600; font-size:0.86rem; color:{_TEXT};">Admin</div>
-            <div style="font-size:0.74rem; color:{_MUTED};">Administrator &middot; {db_name_escaped}</div>
+            <div style="font-size:0.74rem; color:{_MUTED};">Administrator · {db_name_escaped}</div>
           </div>
         </div>
         """,
@@ -890,7 +1301,7 @@ def _render_top_header(db_path: str, page: str) -> None:
     st.markdown(
         f"""
         <div class="apex-top-strip">
-          <div class="apex-breadcrumb">Apex AI Solutions &nbsp;/&nbsp; <strong>{safe_page}</strong></div>
+          <div class="apex-breadcrumb">Apex AI Solutions \u00a0/\u00a0 <strong>{safe_page}</strong></div>
           <div class="apex-pill-row">
             <span class="status-pill-online"><span class="status-dot"></span>System Online</span>
             <span class="{db_cls}"><span class="status-dot"></span>{db_label}</span>
@@ -899,7 +1310,7 @@ def _render_top_header(db_path: str, page: str) -> None:
         <div class="apex-greeting-row">
           <div>
             <div class="apex-greeting-title">{html.escape(greeting)}</div>
-            <div class="apex-greeting-sub">Here&#39;s what&#39;s happening with your business today.</div>
+            <div class="apex-greeting-sub">Here's what's happening with your business today.</div>
           </div>
           <div class="apex-date-card">
             <div style="width:32px; height:32px; border-radius:9px; background:{_PEACH};
@@ -940,18 +1351,24 @@ def main() -> None:
 
     # 1. Security & Configuration Check
     configured_admin_pw = os.getenv("ADMIN_PASSWORD", "").strip()
-    if not configured_admin_pw or configured_admin_pw in DISALLOWED_ADMIN_PASSWORDS:
+    configured_admin_email = os.getenv("ADMIN_EMAIL", "").strip().lower()
+    if (
+        not configured_admin_pw
+        or configured_admin_pw in DISALLOWED_ADMIN_PASSWORDS
+        or not configured_admin_email
+        or configured_admin_email in DISALLOWED_ADMIN_EMAILS
+    ):
         st.title("Apex AI Solutions — Operations Control Center")
         st.error(
-            "**Configuration Warning:** `ADMIN_PASSWORD` is unset, empty, or configured to an "
+            "**Configuration Warning:** `ADMIN_EMAIL` or `ADMIN_PASSWORD` is unset, empty, or configured to an "
             "insecure default placeholder.\n\n"
             "To enable the Ops Dashboard, please update your `.env` file with a strong, custom "
-            "`ADMIN_PASSWORD` and reload the application."
+            "`ADMIN_EMAIL` and `ADMIN_PASSWORD` and reload the application."
         )
         st.stop()
 
     # 2. Authenticate before showing any page content
-    render_login_gate(configured_admin_pw)
+    render_login_gate(configured_admin_email, configured_admin_pw)
 
     # 3. Database path, sidebar, and header
     db_path = os.getenv("DB_PATH", "appointments.db")
@@ -1193,8 +1610,8 @@ def _render_recent_appointments_card(recent_apts: List[Dict[str, Any]]) -> None:
             f"<div class='apex-list-row'>"
             f"  <div>"
             f"    <div style='font-weight:600; font-size:0.88rem; color:{_TEXT};'>{name}</div>"
-            f"    <div style='font-size:0.78rem; color:{_MUTED};'>{service} &middot; {date_str} {time_str}</div>"
-            f"    <div style='font-size:0.74rem; color:{_MUTED};'>{phone} &middot; {email}</div>"
+            f"    <div style='font-size:0.78rem; color:{_MUTED};'>{service} · {date_str} {time_str}</div>"
+            f"    <div style='font-size:0.74rem; color:{_MUTED};'>{phone} · {email}</div>"
             f"  </div>"
             f"  <span class='apex-badge {badge_cls}'>{label}</span>"
             f"</div>"
@@ -1208,7 +1625,7 @@ def _render_recent_appointments_card(recent_apts: List[Dict[str, Any]]) -> None:
         <div class="apex-card">
           <div class="apex-card-header">
             <div class="apex-card-heading">Recent Appointments</div>
-            <div class="apex-card-sub">Masked PII &middot; PKT</div>
+            <div class="apex-card-sub">Masked PII · PKT</div>
           </div>
           {rows_html}
         </div>
@@ -1274,7 +1691,7 @@ def _render_ai_activity_card(
         <div class="apex-card">
           <div class="apex-card-header">
             <div class="apex-card-heading">AI Agent Activity</div>
-            <div class="apex-card-sub">Live Call &amp; Security Feed</div>
+            <div class="apex-card-sub">Live Call & Security Feed</div>
           </div>
           {rows_html}
         </div>
@@ -1433,16 +1850,16 @@ def render_page_overview(db_path: str) -> None:
     _render_appointments_saas_table(
         recent_apts,
         title="Recent Appointments",
-        subtitle="Latest 5 bookings &middot; Masked PII &middot; PKT",
+        subtitle="Latest 5 bookings · Masked PII · PKT",
         empty_message="No appointments yet.",
     )
 
-    # Audit Data Tables (SaaS HTML tables + collapsed st.dataframe for test/export compatibility)
-    with st.expander("Audit Data Tables (Masked Telemetry)", expanded=False):
+    # Overview-only Audit Data View (SaaS HTML tables + collapsed st.dataframe for test/export compatibility)
+    with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
         _render_appointments_saas_table(
             recent_apts,
             title="Recent Appointments (Audit)",
-            subtitle="Masked PII &middot; PKT",
+            subtitle="Masked PII · PKT",
             empty_message="No appointments yet.",
         )
         render_saas_table(
@@ -1462,7 +1879,7 @@ def render_page_overview(db_path: str) -> None:
             badge_key="escalated",
             badge_map=_ESCALATED_BADGE_MAP,
             title="Recent Conversations (Audit)",
-            subtitle="Masked PII &middot; PKT",
+            subtitle="Masked PII · PKT",
         )
         _render_appointments_dataframe(recent_apts)
         _render_calls_dataframe(recent_calls, include_summary=False)
@@ -1517,7 +1934,7 @@ def render_page_appointments(db_path: str) -> None:
         empty_message="No appointments found matching the selected filter criteria.",
     )
 
-    with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
+    with st.expander("Masked DataFrame Export", expanded=False):
         _render_appointments_dataframe(appointments)
 
 
@@ -1551,7 +1968,7 @@ def render_page_conversations(db_path: str) -> None:
         subtitle=f"Showing {len(call_logs)} interaction(s) (latest 200)",
     )
 
-    with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
+    with st.expander("Masked DataFrame Export", expanded=False):
         _render_calls_dataframe(call_logs, include_summary=True)
 
 
@@ -1583,7 +2000,7 @@ def render_page_security_logs(db_path: str) -> None:
             subtitle=f"Showing {len(sec_events)} event(s) (latest 200)",
         )
 
-        with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
+        with st.expander("Masked DataFrame Export", expanded=False):
             if sec_events:
                 df_sec = pd.DataFrame(sec_events)
                 cols = ["id", "session_id", "ip", "event_type", "detail", "created_at"]
@@ -1626,7 +2043,7 @@ def render_page_security_logs(db_path: str) -> None:
             subtitle=f"Showing {len(call_logs)} interaction(s) (latest 200)",
         )
 
-        with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
+        with st.expander("Masked DataFrame Export", expanded=False):
             _render_calls_dataframe(call_logs, include_summary=False)
 
 

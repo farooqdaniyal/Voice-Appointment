@@ -11,8 +11,9 @@ Validates:
 """
 
 import uuid
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
@@ -331,3 +332,55 @@ def test_public_slots_and_health(test_setup):
     assert s.status_code == 200
     assert s.json()["success"] is True
     assert s.json()["data"]["total_available"] == 16
+
+
+def test_slots_future_weekday_returns_documented_shape(test_setup):
+    """GET /slots/<future_weekday> returns documented success payload with data.available_slots."""
+    client, _, _ = test_setup
+    today_pkt = datetime.now(ZoneInfo("Asia/Karachi")).date()
+    # Pick the next upcoming weekday (Mon-Fri) strictly after today in PKT
+    days_ahead = 1
+    while (today_pkt + timedelta(days=days_ahead)).weekday() >= 5:
+        days_ahead += 1
+    future_weekday = (today_pkt + timedelta(days=days_ahead)).isoformat()
+
+    resp = client.get(f"/slots/{future_weekday}")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is True
+    assert body["data"]["date"] == future_weekday
+    assert isinstance(body["data"]["available_slots"], list)
+    assert body["data"]["total_available"] == 16
+    assert "10:00" in body["data"]["available_slots"]
+
+
+def test_slots_past_date_returns_error_shape(test_setup):
+    """GET /slots/<past_date> returns success=False and error message rather than an empty list."""
+    client, _, _ = test_setup
+    today_pkt = datetime.now(ZoneInfo("Asia/Karachi")).date()
+    past_date = (today_pkt - timedelta(days=1)).isoformat()
+
+    resp = client.get(f"/slots/{past_date}")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["success"] is False
+    assert body["data"] is None
+    assert "past date" in body["message"].lower()
+
+
+def test_frontend_slot_logic_distinguishes_populated_empty_and_error():
+    """Verify static/app.js reads data.available_slots and separates error, empty, and populated states."""
+    app_js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
+
+    # Must read backend's data.available_slots (not only data.slots)
+    assert "dataObj.available_slots" in app_js
+    assert "resolveSlotsResponse" in app_js
+    # Must distinguish error vs empty vs ok
+    assert 'status: "error"' in app_js
+    assert 'status: "empty"' in app_js
+    assert 'status: "ok"' in app_js
+    assert 'resolved.status === "error"' in app_js
+    assert 'resolved.status === "empty"' in app_js
+    assert '"No slots available for this date."' in app_js
+    # Must convert slot times to 12h AM/PM chips
+    assert "formatTo12h(slot.time)" in app_js

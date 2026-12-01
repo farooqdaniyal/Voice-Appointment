@@ -328,11 +328,13 @@ def _missing_contact_prompt(has_phone: bool, has_email: bool) -> str:
 
 
 def _clean_artifacts(text: str) -> str:
-    """Clean repeated ellipsis/dot artifacts and fragmented filler words."""
+    """Clean repeated ellipsis/dot artifacts, Unicode hyphens, and fragmented filler words."""
+    # Normalize Unicode hyphens/dashes (e.g. non-breaking hyphen U+2011 in APT‑S2) to ASCII '-'
+    t = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", text)
     t = re.sub(
         r"\b(?:let'?s\s+let|let\s+us\s+let)\b\s*(?:(?:\.\.\.|\u2026|\.)\s*)*",
         "",
-        text,
+        t,
         flags=re.IGNORECASE,
     )
     t = re.sub(r"(?:(?:\.\.\.|\u2026|\.{2,})\s*)+", " ", t)
@@ -340,6 +342,29 @@ def _clean_artifacts(text: str) -> str:
     t = re.sub(r"\s+([.,!?])", r"\1", t)
     t = re.sub(r"\s{2,}", " ", t).strip()
     return t
+
+
+def _ensure_cancel_confirmation(reply: str, canceled_data: Optional[Dict[str, Any]]) -> str:
+    """
+    Guarantee a clear, ungarbled cancellation confirmation when cancel_appointment succeeded.
+    Replaces truncated or mangled LLM summaries (e.g. 'Your appointment (reference APT‑S2 ) has...').
+    """
+    if not canceled_data:
+        return reply
+    ref_code = str(canceled_data.get("reference_code") or "").strip().upper()
+    if not ref_code:
+        return reply
+
+    norm = _clean_artifacts(reply or "")
+    has_ref = ref_code.lower() in norm.lower()
+    has_cancel_word = bool(re.search(r"\b(?:cancel\w*|mansookh)\b", norm, re.IGNORECASE))
+    looks_broken = bool(
+        re.search(r"\(\s*reference\s+[^)]*\s+\)", norm, re.IGNORECASE)
+        or re.search(r"\b(?:has|been|is|was)\s*[.!?]?$", norm, re.IGNORECASE)
+    )
+    if has_ref and has_cancel_word and not looks_broken:
+        return norm
+    return f"Your appointment (reference {ref_code}) has been canceled."
 
 
 def _deduplicate_reply(text: str, user_messages: Optional[List[str]] = None) -> str:
@@ -827,6 +852,7 @@ class Agent:
         executed_tool_calls: List[Dict[str, Any]] = []
         final_reply: str = ""
         booking_data: Optional[Dict[str, Any]] = None
+        canceled_data: Optional[Dict[str, Any]] = None
 
         # Deterministic path: user cannot verify phone/email during cancel or reschedule
         in_cancel_or_reschedule = bool(
@@ -904,6 +930,8 @@ class Agent:
                             tool_result = self._execute_tool(fname, parsed_args)
                             if fname in ("book_appointment", "reschedule_appointment") and tool_result.get("success"):
                                 booking_data = tool_result.get("data")
+                            elif fname == "cancel_appointment" and tool_result.get("success"):
+                                canceled_data = tool_result.get("data")
 
                             turn_messages.append({
                                 "role": "tool",
@@ -923,6 +951,7 @@ class Agent:
                         if did_esc:
                             turn_escalated = True
                             escalation_reason = escalation_reason or esc_msg
+                        final_reply = _ensure_cancel_confirmation(final_reply, canceled_data)
                         assistant_record["content"] = final_reply
                         turn_messages.append(assistant_record)
                         break
@@ -947,6 +976,7 @@ class Agent:
         if did_esc:
             turn_escalated = True
             escalation_reason = escalation_reason or esc_msg
+        final_reply = _ensure_cancel_confirmation(final_reply, canceled_data)
 
         # Update conversation session memory (without system prompt)
         history_to_save = [m for m in turn_messages if m.get("role") != "system"]

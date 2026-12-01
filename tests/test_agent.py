@@ -1023,3 +1023,53 @@ def test_session_memory_stores_cleaned_reply_not_leaked_reasoning(temp_db):
     assert "The user wants" not in assistant_msgs[0]
     assert "According to policy" not in assistant_msgs[0]
     assert "Which date would you like to book?" in assistant_msgs[0]
+
+
+def test_cancel_confirmation_repairs_garbled_or_truncated_reply(temp_db):
+    """
+    When cancel_appointment succeeds and the LLM returns a garbled/cut-off reply
+    (e.g. 'Your appointment (reference APT\\u2011S2 ) has...'), the agent must return
+    a clean, complete cancellation confirmation containing the exact reference code.
+    """
+    from app.tools import book_appointment
+
+    today_pkt = datetime.now().date()
+    future_date = (today_pkt + timedelta(days=5)).isoformat()
+    booked = book_appointment(
+        customer_name="Zainab Khan",
+        customer_phone="03001234567",
+        customer_email="zainab@example.com",
+        service_type="Custom AI Solutions",
+        date=future_date,
+        time_slot="11:00",
+        db_path=temp_db,
+    )
+    assert booked["success"] is True
+    ref_code = booked["data"]["reference_code"]
+
+    cancel_args = {
+        "reference_code": ref_code,
+        "verification_contact": "03001234567",
+        "user_confirmed": True,
+    }
+    responses = [
+        FakeCompletionResponse(
+            tool_calls=[FakeToolCall("call_cancel_ok", "cancel_appointment", json.dumps(cancel_args))]
+        ),
+        FakeCompletionResponse(
+            content=f"Your appointment (reference {ref_code[:6].replace('-', '\u2011')} ) has..."
+        ),
+    ]
+    client = FakeGroqClient(responses)
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="session-cancel-garbled",
+        user_text=f"Yes, please cancel {ref_code} with phone 03001234567.",
+    )
+
+    assert res["reply"] == f"Your appointment (reference {ref_code}) has been canceled."
+    assert "\u2011" not in res["reply"]
+    assert "..." not in res["reply"]
+    assert ref_code in res["reply"]
+    assert "canceled" in res["reply"].lower()
