@@ -34,6 +34,7 @@ from app.database import (
     get_db,
     get_utc_now,
 )
+from app.notifications import notify_async
 
 # ==============================================================================
 # Domain Constants
@@ -358,7 +359,7 @@ def book_appointment(
             weekday_name = date_val.strftime("%A")
             formatted_date = f"{weekday_name}, {clean_date}"
 
-            return {
+            result_payload = {
                 "success": True,
                 "message": f"Appointment successfully booked for {formatted_date} at {clean_slot} with reference {ref_code}.",
                 "data": {
@@ -377,6 +378,19 @@ def book_appointment(
                     "created_at": row["created_at"],
                 },
             }
+            notify_payload = {
+                "reference_code": ref_code,
+                "customer_name": row["customer_name"],
+                "customer_phone": row["customer_phone"],
+                "customer_email": row["customer_email"],
+                "service_type": row["service_type"],
+                "date": row["date"],
+                "time_slot": row["time_slot"],
+                "rescheduled_from": row["rescheduled_from"],
+            }
+
+        notify_async(notify_payload, event_type="booked")
+        return result_payload
     except (sqlite3.IntegrityError, DoubleBookingError):
         weekday_name = date_val.strftime("%A")
         return {
@@ -581,7 +595,7 @@ def reschedule_appointment(
             weekday_name = date_val.strftime("%A")
             formatted_date = f"{weekday_name}, {clean_new_date}"
 
-            return {
+            result_payload = {
                 "success": True,
                 "message": f"Appointment successfully rescheduled to {formatted_date} at {clean_new_slot}. New reference code: {new_ref}.",
                 "data": {
@@ -600,6 +614,20 @@ def reschedule_appointment(
                     "created_at": new_row["created_at"],
                 },
             }
+            notify_payload = {
+                "reference_code": new_ref,
+                "previous_reference_code": clean_ref,
+                "rescheduled_from": clean_ref,
+                "customer_name": new_row["customer_name"],
+                "customer_phone": new_row["customer_phone"],
+                "customer_email": new_row["customer_email"],
+                "service_type": new_row["service_type"],
+                "date": new_row["date"],
+                "time_slot": new_row["time_slot"],
+            }
+
+        notify_async(notify_payload, event_type="rescheduled")
+        return result_payload
     except (sqlite3.IntegrityError, DoubleBookingError):
         weekday_name = date_val.strftime("%A")
         return {
