@@ -2,7 +2,7 @@
 Optional, Non-Blocking Dual-Channel Notification Service
 Channels:
 - Email via SMTP (with STARTTLS / SSL and RFC 5545 .ics calendar attachment)
-- WhatsApp via HTTP/HTTPS webhook (e.g. n8n)
+- WhatsApp / n8n via HTTP/HTTPS webhook
 
 All channels are disabled by default and fail-safe: exceptions never propagate
 to callers, and logs/security events strictly mask all customer PII and secrets.
@@ -23,6 +23,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app.database import create_security_event
+from app.validation import normalize_phone
 
 logger = logging.getLogger(__name__)
 
@@ -97,33 +98,14 @@ def _mask_phone_safe(phone: str) -> str:
 
 def normalize_whatsapp_phone(phone: str) -> Optional[str]:
     """
-    Normalize Pakistani numbers (03XXXXXXXXX, 3XXXXXXXXX, 92XXXXXXXXXX, 0092..., +92...)
-    to +923XXXXXXXXX. Non-Pakistani numbers must already be valid E.164 (+ and 8..15 digits).
-    Returns None if invalid.
+    Thin alias over app.validation.normalize_phone for WhatsApp notifications.
+    Also supports 10-digit 3XXXXXXXXX shorthand for backward compatibility.
     """
-    if not phone or not isinstance(phone, str):
-        return None
-    compact = re.sub(r"[\s\-\(\)\.]+", "", phone.strip())
-    if not compact:
-        return None
-
-    # Pakistani mobile patterns -> +923XXXXXXXXX (10 digits after +92)
-    if re.fullmatch(r"03\d{9}", compact):
-        return f"+92{compact[1:]}"
-    if re.fullmatch(r"3\d{9}", compact):
-        return f"+92{compact}"
-    if re.fullmatch(r"923\d{9}", compact):
-        return f"+{compact}"
-    if re.fullmatch(r"00923\d{9}", compact):
-        return f"+{compact[2:]}"
-    if re.fullmatch(r"\+923\d{9}", compact):
-        return compact
-
-    # Any other international number must already be valid E.164 (+ followed by 8-15 digits)
-    if _E164_RE.fullmatch(compact) and not compact.startswith("+92"):
-        return compact
-
-    return None
+    if isinstance(phone, str):
+        compact = re.sub(r"[\s\-\(\)\.]+", "", phone.strip())
+        if re.fullmatch(r"3\d{9}", compact):
+            return f"+92{compact}"
+    return normalize_phone(phone)
 
 
 def _log_notification_issue(
@@ -173,8 +155,10 @@ def _build_ics_attachment(appointment: Dict[str, Any], event_type: str) -> bytes
     sequence = 1 if event_type == "rescheduled" else 0
 
     start_pkt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M").replace(tzinfo=_PKT_TZ)
+    from app.tools import SLOT_MINUTES
+
     start_utc = start_pkt.astimezone(timezone.utc)
-    end_utc = start_utc + timedelta(minutes=30)
+    end_utc = start_utc + timedelta(minutes=SLOT_MINUTES)
     dtstamp_utc = datetime.now(timezone.utc)
 
     fmt = "%Y%m%dT%H%M%SZ"
@@ -310,7 +294,7 @@ def _is_allowed_webhook_url(url: str) -> bool:
 
 
 def _send_whatsapp_notification(appointment: Dict[str, Any], event_type: str) -> str:
-    """Send booking/reschedule notification via WhatsApp HTTP webhook."""
+    """Send booking/reschedule/cancellation payload via HTTP webhook (n8n)."""
     if not _is_enabled("ENABLE_WHATSAPP_NOTIFICATIONS"):
         return "skipped_disabled"
 
@@ -332,25 +316,34 @@ def _send_whatsapp_notification(appointment: Dict[str, Any], event_type: str) ->
 
     try:
         customer_name = _strip_control_chars(appointment.get("customer_name") or "Customer")
+        customer_email = _strip_control_chars(appointment.get("customer_email") or "")
         service = _strip_control_chars(appointment.get("service_type") or "Consultation")
         date_str = _strip_control_chars(appointment.get("date") or "")
         time_24h = _strip_control_chars(appointment.get("time_slot") or "")
-        time_pkt = f"{_format_time_12h(time_24h)} PKT"
+        time_12h = _format_time_12h(time_24h)
+        webhook_event_type = event_type.upper()
 
-        action_word = "rescheduled" if event_type == "rescheduled" else "confirmed"
+        if event_type == "cancelled":
+            action_word = "cancelled"
+        elif event_type == "rescheduled":
+            action_word = "rescheduled"
+        else:
+            action_word = "confirmed"
+
         message_text = (
             f"Hello {customer_name}, your {service} appointment ({ref_code}) is {action_word} "
-            f"for {date_str} at {time_pkt}."
+            f"for {date_str} at {time_12h} PKT."
         )
 
         payload = {
-            "event_type": event_type,
+            "event_type": webhook_event_type,
             "reference_code": ref_code,
             "customer_name": customer_name,
             "phone": normalized_phone,
+            "customer_email": customer_email,
             "service": service,
             "date": date_str,
-            "time_pkt": time_pkt,
+            "time_pkt": time_24h,
             "message_text": message_text,
         }
 
@@ -366,8 +359,19 @@ def _send_whatsapp_notification(appointment: Dict[str, Any], event_type: str) ->
             follow_redirects=False,
         )
         if 200 <= resp.status_code < 300:
+            console_msg = (
+                f"[webhook] event={webhook_event_type} ref={ref_code or 'unknown'} "
+                f"recipient={masked_phone} status={resp.status_code}"
+            )
+            logger.info(console_msg)
+            print(console_msg, flush=True)
             return "sent"
 
+        console_msg = (
+            f"[webhook] event={webhook_event_type} ref={ref_code or 'unknown'} "
+            f"recipient={masked_phone} status={resp.status_code} error=HTTP{resp.status_code}"
+        )
+        print(console_msg, flush=True)
         _log_notification_issue(
             "whatsapp",
             "failed",
@@ -377,18 +381,26 @@ def _send_whatsapp_notification(appointment: Dict[str, Any], event_type: str) ->
         )
         return "failed"
     except Exception as exc:
+        console_msg = (
+            f"[webhook] event={event_type.upper()} ref={ref_code or 'unknown'} "
+            f"recipient={masked_phone} error={type(exc).__name__}"
+        )
+        print(console_msg, flush=True)
         _log_notification_issue("whatsapp", "failed", ref_code, masked_phone, error_class=type(exc).__name__)
         return "failed"
+
+
+def jls_extract_def():
+    return """
+        Send enabled notifications synchronously and return per-channel status.
+        Never raises an exception.
+        """
 
 
 def send_booking_notifications(
     appointment: Dict[str, Any], event_type: str = "booked"
 ) -> Dict[str, str]:
-    """
-    Send enabled notifications synchronously and return per-channel status.
-    Never raises an exception.
-    """
-    norm_event = "rescheduled" if event_type == "rescheduled" else "booked"
+    norm_event = event_type if event_type in ("booked", "rescheduled", "cancelled") else "booked"
     return {
         "email": _send_email_notification(appointment, norm_event),
         "whatsapp": _send_whatsapp_notification(appointment, norm_event),
@@ -400,6 +412,9 @@ def notify_async(appointment: Dict[str, Any], event_type: str = "booked") -> Opt
     Dispatch booking notifications asynchronously on the module-level ThreadPoolExecutor.
     Never blocks the caller and never lets an exception escape.
     """
+    if not _is_enabled("ENABLE_EMAIL_NOTIFICATIONS") and not _is_enabled("ENABLE_WHATSAPP_NOTIFICATIONS"):
+        return None
+
     snapshot = dict(appointment or {})
 
     def _safe_runner() -> Dict[str, str]:

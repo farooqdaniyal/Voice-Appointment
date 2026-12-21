@@ -16,6 +16,7 @@ Features:
 """
 
 import os
+import re
 import secrets
 import sqlite3
 import string
@@ -428,6 +429,21 @@ def create_appointment(
     Uses BEGIN IMMEDIATE to serialize concurrent bookings.
     Raises DoubleBookingError (subclass of sqlite3.IntegrityError) if slot is booked.
     """
+    if not customer_name or not str(customer_name).strip():
+        raise ValueError("customer_name is required.")
+    if not service_type or not str(service_type).strip():
+        raise ValueError("service_type is required.")
+    if not date or not str(date).strip():
+        raise ValueError("date is required.")
+    if not time_slot or not str(time_slot).strip():
+        raise ValueError("time_slot is required.")
+    clean_phone_digits = re.sub(r"\D", "", str(customer_phone or ""))
+    if not (7 <= len(clean_phone_digits) <= 15):
+        raise ValueError("customer_phone must contain 7 to 15 digits.")
+    clean_email = str(customer_email or "").strip()
+    if "@" not in clean_email or "." not in clean_email.split("@", 1)[1]:
+        raise ValueError("customer_email must be a valid email address.")
+
     if created_at is None:
         created_at = get_utc_now()
 

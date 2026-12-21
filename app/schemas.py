@@ -84,3 +84,5 @@ class HealthResponse(BaseModel):
     status: str
     database: str
     timestamp: str
+    providers: Optional[Dict[str, bool]] = None
+    degraded: bool = False

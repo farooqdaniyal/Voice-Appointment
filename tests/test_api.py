@@ -331,7 +331,7 @@ def test_public_slots_and_health(test_setup):
     s = client.get(f"/slots/{future_slots_date}")
     assert s.status_code == 200
     assert s.json()["success"] is True
-    assert s.json()["data"]["total_available"] == 16
+    assert s.json()["data"]["total_available"] == 10
 
 
 def test_slots_future_weekday_returns_documented_shape(test_setup):
@@ -350,8 +350,8 @@ def test_slots_future_weekday_returns_documented_shape(test_setup):
     assert body["success"] is True
     assert body["data"]["date"] == future_weekday
     assert isinstance(body["data"]["available_slots"], list)
-    assert body["data"]["total_available"] == 16
-    assert "10:00" in body["data"]["available_slots"]
+    assert body["data"]["total_available"] == 10
+    assert "11:00" in body["data"]["available_slots"]
 
 
 def test_slots_past_date_returns_error_shape(test_setup):

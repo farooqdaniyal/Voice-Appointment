@@ -14,7 +14,7 @@ import pytest
 
 from app.database import get_db, get_security_events, init_db
 from app.notifications import normalize_whatsapp_phone, send_booking_notifications
-from app.tools import book_appointment, reschedule_appointment
+from app.tools import book_appointment, cancel_appointment, reschedule_appointment
 
 
 def _future_date_str(days_ahead: int = 7) -> str:
@@ -184,12 +184,26 @@ def test_mocked_whatsapp_webhook_payload_secret_and_security(monkeypatch):
         "reference_code",
         "customer_name",
         "phone",
+        "customer_email",
         "service",
         "date",
         "time_pkt",
         "message_text",
     }
+    assert call_kwargs["json"]["event_type"] == "BOOKED"
     assert call_kwargs["json"]["phone"] == "+923001234567"
+    assert call_kwargs["json"]["customer_email"] == "customer@example.com"
+    assert call_kwargs["json"]["time_pkt"] == "14:30"
+
+    # RESCHEDULED and CANCELLED payloads use uppercase event_type and HH:MM time_pkt
+    with patch("app.notifications.httpx.post", return_value=mock_resp) as mock_post_events:
+        res_resched = send_booking_notifications(_sample_appointment("rescheduled"), event_type="rescheduled")
+        res_cancel = send_booking_notifications(_sample_appointment("booked"), event_type="cancelled")
+    assert res_resched["whatsapp"] == "sent"
+    assert res_cancel["whatsapp"] == "sent"
+    assert mock_post_events.call_args_list[0].kwargs["json"]["event_type"] == "RESCHEDULED"
+    assert mock_post_events.call_args_list[0].kwargs["json"]["time_pkt"] == "15:30"
+    assert mock_post_events.call_args_list[1].kwargs["json"]["event_type"] == "CANCELLED"
 
     # Without secret, header omitted
     monkeypatch.delenv("WHATSAPP_WEBHOOK_SECRET", raising=False)
@@ -225,7 +239,7 @@ def test_failure_isolation_and_no_notification_fields_in_tool_result(notif_db, m
             customer_email="customer@example.com",
             service_type="Custom AI Solutions",
             date=future_date,
-            time_slot="10:00",
+            time_slot="11:00",
             db_path=notif_db,
         )
         assert booked["success"] is True
@@ -249,8 +263,9 @@ def test_failure_isolation_and_no_notification_fields_in_tool_result(notif_db, m
     assert row is not None and row["status"] == "booked"
 
 
-def test_booking_returns_without_waiting_for_slow_async_sender(notif_db):
+def test_booking_returns_without_waiting_for_slow_async_sender(notif_db, monkeypatch):
     """notify_async runs in background thread so book_appointment returns immediately."""
+    monkeypatch.setenv("ENABLE_EMAIL_NOTIFICATIONS", "true")
     started = []
     finished = []
 
@@ -319,3 +334,41 @@ def test_pii_masked_in_logs_and_security_events_on_failure(notif_db, monkeypatch
     assert "top-secret-webhook" not in combined
     assert "RuntimeError" in combined
     assert "OSError" in combined
+
+
+def test_cancel_appointment_fires_cancelled_webhook(notif_db, monkeypatch):
+    """cancel_appointment commits and fires CANCELLED webhook payload with customer_email."""
+    monkeypatch.setenv("ENABLE_WHATSAPP_NOTIFICATIONS", "true")
+    monkeypatch.setenv("WHATSAPP_WEBHOOK_URL", "http://localhost:5678/webhook/test")
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+
+    with patch("app.notifications.httpx.post", return_value=mock_resp) as mock_post:
+        booked = book_appointment(
+            customer_name="Cancel Webhook User",
+            customer_phone="03001234567",
+            customer_email="customer@example.com",
+            service_type="Custom AI Solutions",
+            date=_future_date_str(11),
+            time_slot="13:00",
+            db_path=notif_db,
+        )
+        assert booked["success"] is True
+
+        canceled = cancel_appointment(
+            reference_code=booked["data"]["reference_code"],
+            verification_contact="03001234567",
+            db_path=notif_db,
+        )
+        assert canceled["success"] is True
+
+        # Wait briefly for async thread pool calls to complete
+        deadline = time.time() + 2.0
+        while mock_post.call_count < 2 and time.time() < deadline:
+            time.sleep(0.05)
+
+    assert mock_post.call_count == 2
+    events = [c.kwargs["json"]["event_type"] for c in mock_post.call_args_list]
+    assert events == ["BOOKED", "CANCELLED"]
+    assert mock_post.call_args_list[1].kwargs["json"]["customer_email"] == "customer@example.com"

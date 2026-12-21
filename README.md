@@ -14,7 +14,7 @@ A production-grade conversational AI agent with text input/output in English and
 - **Agent Intelligence & Orchestration**:
   - **Bounded Tool-Calling Loop**: Uses Groq LLMs (`llama-3.3-70b-versatile`) with strict multi-step tool execution limits (max 5 iterations per turn) to eliminate recursion and runaways.
   - **Deterministic Confirmation Gates**: Explicit user approval (`user_confirmed=True`) is strictly required before committing appointments, cancellations, or slot modifications.
-  - **Atomic Slot Locking**: SQLite transactions guarantee zero double-booking on overlapping 30-minute intervals during concurrent access.
+  - **Atomic Slot Locking**: SQLite transactions guarantee zero double-booking on overlapping 60-minute intervals (11:00 AM to 9:00 PM PKT, 11:00–20:00 starts) during concurrent access.
   - **Verification-Gated Cancellation & Rescheduling**: Two-factor identity verification (booking reference `APT-XXXXXX` + customer phone or email) with enumeration-safe constant responses and temporary lockout guards across both text and voice.
 - **Operational Intelligence**:
   - Dedicated Streamlit Operations Dashboard (`dashboard.py`) for real-time KPI tracking, service breakdown, appointment filtering, and call audit logging.

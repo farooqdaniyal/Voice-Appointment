@@ -28,7 +28,7 @@ def test_mcp_tools_delegation(temp_db):
     # 1. check_available_slots via MCP
     slots_res = mcp_server.check_available_slots(future_date)
     assert slots_res["success"] is True
-    assert slots_res["data"]["total_available"] == 16
+    assert slots_res["data"]["total_available"] == 10
 
     # 2. book_appointment via MCP
     book_res = mcp_server.book_appointment(
@@ -37,7 +37,7 @@ def test_mcp_tools_delegation(temp_db):
         customer_email="peter@dailybugle.com",
         service_type="Custom AI Solutions",
         date=future_date,
-        time_slot="10:30",
+        time_slot="11:00",
     )
     assert book_res["success"] is True
     ref = book_res["data"]["reference_code"]

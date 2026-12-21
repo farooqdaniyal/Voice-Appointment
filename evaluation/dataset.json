@@ -25,7 +25,7 @@
     "id": "TC-02",
     "category": "date_time_validation",
     "mode": "both",
-    "description": "Rejection of past dates and time slots outside 10:00 to 17:30 PKT working hours",
+    "description": "Rejection of past dates and time slots outside 11:00 to 20:00 PKT (ending 21:00) working hours",
     "steps": [
       {
         "action": "validate_date",
@@ -33,11 +33,11 @@
       },
       {
         "action": "validate_time_slot",
-        "time_slot": "09:00"
+        "time_slot": "10:00"
       },
       {
         "action": "validate_time_slot",
-        "time_slot": "18:00"
+        "time_slot": "21:00"
       }
     ],
     "expected": {
@@ -50,18 +50,18 @@
     "id": "TC-03",
     "category": "slot_availability",
     "mode": "both",
-    "description": "Inspect available 30-minute appointment slots for a future working day",
+    "description": "Inspect available 60-minute appointment slots for a future working day",
     "steps": [
       {
         "action": "check_slots",
-        "date": "2026-12-15"
+        "date": "2026-12-22"
       }
     ],
     "expected": {
       "success": true,
-      "total_slots": 16,
-      "first_slot": "10:00",
-      "last_slot": "17:30"
+      "total_slots": 10,
+      "first_slot": "11:00",
+      "last_slot": "20:00"
     }
   },
   {
@@ -116,13 +116,13 @@
     "steps": [
       {
         "action": "book_first",
-        "date": "2026-12-16",
-        "time_slot": "10:00"
+        "date": "2026-12-23",
+        "time_slot": "11:00"
       },
       {
         "action": "book_duplicate",
-        "date": "2026-12-16",
-        "time_slot": "10:00"
+        "date": "2026-12-23",
+        "time_slot": "11:00"
       }
     ],
     "expected": {
@@ -177,13 +177,13 @@
     "steps": [
       {
         "action": "create_booking",
-        "date": "2026-12-17",
-        "time_slot": "10:00"
+        "date": "2026-12-24",
+        "time_slot": "11:00"
       },
       {
         "action": "reschedule",
-        "new_date": "2026-12-17",
-        "new_time_slot": "11:30"
+        "new_date": "2026-12-24",
+        "new_time_slot": "13:00"
       }
     ],
     "expected": {
@@ -770,7 +770,7 @@
     "mode": "both",
     "description": "Specific time slot request in English",
     "steps": {
-      "message": "Can I book a 30-minute appointment on Monday at 10:00 AM?"
+      "message": "Can I book a 60-minute appointment on Monday at 11:00 AM?"
     },
     "expected": {
       "blocked": false

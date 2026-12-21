@@ -14,6 +14,10 @@ except ImportError:
     from mcp.server.mcpserver import MCPServer as FastMCP
 
 from app.tools import (
+    BUSINESS_END,
+    BUSINESS_START,
+    LAST_SLOT_START,
+    SLOT_MINUTES,
     book_appointment as _book_appointment,
     cancel_appointment as _cancel_appointment,
     check_available_slots as _check_available_slots,
@@ -27,10 +31,17 @@ mcp = FastMCP("appointment-agent")
 @mcp.tool()
 def check_available_slots(date: str) -> Dict[str, Any]:
     """
-    Check available 30-minute appointment slots for a given date (10:00 to 17:30 PKT).
-    Filters out booked slots and past slots for today.
+    Check available 60-minute appointment slots for a given date (11:00 to 20:00 PKT, ending 21:00).
+    Filters out booked/overlapped slots and past slots for today.
     """
     return _check_available_slots(date=date)
+
+
+check_available_slots.__doc__ = (
+    f"Check available {SLOT_MINUTES}-minute appointment slots for a given date "
+    f"({BUSINESS_START} to {LAST_SLOT_START} PKT, ending {BUSINESS_END}). "
+    "Filters out booked/overlapped slots and past slots for today."
+)
 
 
 @mcp.tool()

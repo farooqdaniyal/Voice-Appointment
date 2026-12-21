@@ -5,7 +5,7 @@ Enterprise Voice & Text-Controlled AI Appointment & Support Agent
 Features:
 - Pure, deterministic tools returning structured responses: `{"success": bool, "message": str, "data": Any}`.
 - Never raises uncaught exceptions for user validation errors.
-- Strict working hours: 10:00 to 17:30 PKT (Asia/Karachi) in 30-minute slots (16 slots daily).
+- Strict working hours: 11:00 to 21:00 PKT (Asia/Karachi) in 60-minute slots (10 slots daily, 11:00 to 20:00 start times).
 - Date and time validation against PKT current time; rejects past dates and expired slots today.
 - Normalized phone (7-15 digits) and regex email validation.
 - PII masking helpers for secure logging and display (`mask_phone`, `mask_email`).
@@ -15,6 +15,7 @@ Features:
 """
 
 import re
+import secrets
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +36,7 @@ from app.database import (
     get_utc_now,
 )
 from app.notifications import notify_async
+from app.validation import normalize_phone as strict_normalize_phone
 
 # ==============================================================================
 # Domain Constants
@@ -47,17 +49,63 @@ VALID_SERVICES = (
     "Workflow Automation",
 )
 
-# 16 daily 30-minute appointment slots from 10:00 to 17:30
+SLOT_MINUTES = 60
+BUSINESS_START = "11:00"
+LAST_SLOT_START = "20:00"
+BUSINESS_END = "21:00"
+
+# 10 daily 60-minute appointment slots from 11:00 to 20:00 (last slot ends at 21:00 / 9:00 PM PKT)
 DAILY_SLOTS: List[str] = [
-    "10:00", "10:30",
-    "11:00", "11:30",
-    "12:00", "12:30",
-    "13:00", "13:30",
-    "14:00", "14:30",
-    "15:00", "15:30",
-    "16:00", "16:30",
-    "17:00", "17:30",
+    f"{hour:02d}:00"
+    for hour in range(
+        int(BUSINESS_START.split(":")[0]),
+        int(LAST_SLOT_START.split(":")[0]) + 1,
+    )
 ]
+
+
+def format_time_12h(time_24h: str) -> str:
+    """Convert 24-hour HH:MM string to 12-hour AM/PM display (e.g. '20:00' -> '8:00 PM')."""
+    if not time_24h or ":" not in str(time_24h):
+        return str(time_24h or "")
+    hour_str, minute_str = str(time_24h).strip().split(":", 1)
+    hour = int(hour_str)
+    minute = int(minute_str)
+    suffix = "AM" if hour < 12 else "PM"
+    h12 = hour % 12 or 12
+    return f"{h12}:{minute:02d} {suffix}"
+
+
+def _slot_to_minutes(time_str: str) -> Optional[int]:
+    """Parse HH:MM into minutes since midnight, returning None if malformed."""
+    if not time_str or ":" not in str(time_str):
+        return None
+    parts = str(time_str).strip().split(":", 1)
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return None
+    hour, minute = int(parts[0]), int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+def _slots_overlap(start_a: str, start_b: str, duration_minutes: int = SLOT_MINUTES) -> bool:
+    """Return True if two [start, start + duration_minutes) windows overlap."""
+    a = _slot_to_minutes(start_a)
+    b = _slot_to_minutes(start_b)
+    if a is None or b is None:
+        return start_a.strip() == start_b.strip()
+    return (a < b + duration_minutes) and (b < a + duration_minutes)
+
+
+def _verify_booking_contact(contact_input: str, stored_phone: str, stored_email: str) -> bool:
+    """Enumeration-safe contact verification matching normalized phone or case-insensitive email."""
+    phone_matches = phones_match(contact_input, stored_phone)
+    email_matches = secrets.compare_digest(
+        contact_input.strip().lower(),
+        (stored_email or "").strip().lower(),
+    )
+    return bool(phone_matches or email_matches)
 
 # Generic security error message to prevent enumeration attacks
 GENERIC_MISMATCH_MSG = "The details provided do not match our records"
@@ -87,25 +135,19 @@ def normalize_phone(phone: str) -> str:
 def phones_match(p1: str, p2: str) -> bool:
     """
     Compare two phone numbers accommodating national and international formats
-    (e.g., 03001234567 vs +92-300-1234567).
+    (e.g., 03001234567 vs +92-300-1234567 vs 923001234567) using normalized
+    forms on both sides and constant-time comparison.
     """
+    n1 = strict_normalize_phone(p1)
+    n2 = strict_normalize_phone(p2)
+    if n1 and n2:
+        return secrets.compare_digest(n1, n2)
+
     c1 = normalize_phone(p1)
     c2 = normalize_phone(p2)
     if not c1 or not c2:
         return False
-    if c1 == c2:
-        return True
-    
-    # Handle Pakistan country code 92 vs leading 0 (e.g. 923001234567 vs 03001234567)
-    if c1.startswith("92") and len(c1) == 12 and c2.startswith("0") and len(c2) == 11:
-        return c1[2:] == c2[1:]
-    if c2.startswith("92") and len(c2) == 12 and c1.startswith("0") and len(c1) == 11:
-        return c2[2:] == c1[1:]
-    
-    # Check if last 10 digits match when length >= 10
-    if len(c1) >= 10 and len(c2) >= 10:
-        return c1[-10:] == c2[-10:]
-    return False
+    return secrets.compare_digest(c1, c2)
 
 
 def mask_phone(phone: str) -> str:
@@ -156,16 +198,25 @@ def mask_email(email: str) -> str:
 
 
 def is_valid_email(email: str) -> bool:
-    """Verify email against standard regex."""
+    """Verify email contains '@' and a valid domain."""
     if not email or not isinstance(email, str):
         return False
-    return bool(EMAIL_REGEX.match(email.strip()))
+    clean = email.strip()
+    if not EMAIL_REGEX.match(clean):
+        return False
+    _, domain = clean.rsplit("@", 1)
+    if ".." in domain or domain.startswith(".") or domain.endswith("."):
+        return False
+    labels = domain.split(".")
+    if len(labels) < 2 or any(not lbl or lbl.startswith("-") or lbl.endswith("-") for lbl in labels):
+        return False
+    tld = labels[-1]
+    return len(tld) >= 2 and tld.isalpha()
 
 
 def is_valid_phone(phone: str) -> bool:
-    """Verify phone contains between 7 and 15 digits."""
-    clean = normalize_phone(phone)
-    return clean.isdigit() and (7 <= len(clean) <= 15)
+    """Verify phone passes strict Pakistani / E.164 validation."""
+    return strict_normalize_phone(phone) is not None
 
 
 def parse_and_validate_date(date_str: str) -> Union[datetime, str]:
@@ -192,12 +243,12 @@ def parse_and_validate_date(date_str: str) -> Union[datetime, str]:
 # ==============================================================================
 def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None) -> Dict[str, Any]:
     """
-    Check available 30-minute appointment slots for a given date (10:00 to 17:30 PKT).
+    Check available 60-minute appointment slots for a given date (11:00 to 20:00 PKT, ending 21:00).
     
     Filters:
     - Rejects invalid date format or past dates.
-    - If date is today in PKT, filters out slots that have already passed.
-    - Queries SQLite for active ('booked') slots and returns only unbooked slots.
+    - If date is today in PKT, filters out slots whose start time is not later than current PKT time.
+    - Queries SQLite for active ('booked') slots and excludes any slot overlapped by a 60-minute window.
     """
     date_val = parse_and_validate_date(date)
     if isinstance(date_val, str):
@@ -217,12 +268,12 @@ def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None)
             """,
             (clean_date,),
         ).fetchall()
-        booked_slots = {row["time_slot"] for row in rows}
+        booked_slots = [row["time_slot"] for row in rows]
 
-    # Filter out booked slots, and past slots if booking for today
+    # Filter out booked/overlapped slots, and past slots if booking for today
     available_slots: List[str] = []
     for slot in DAILY_SLOTS:
-        if slot in booked_slots:
+        if any(_slots_overlap(slot, existing) for existing in booked_slots):
             continue
         if is_today and slot <= current_time_str:
             continue
@@ -284,18 +335,51 @@ def book_appointment(
         }
 
     raw_phone = customer_phone.strip() if customer_phone else ""
-    if len(raw_phone) > 20 or not is_valid_phone(raw_phone):
+    raw_email = customer_email.strip() if customer_email else ""
+
+    if not raw_phone and not raw_email:
         return {
             "success": False,
-            "message": "Invalid phone number. Must contain 7 to 15 digits (max 20 characters).",
+            "message": "Phone number and email address are required before booking. Please ask the user for their phone number and email address first.",
+            "data": None,
+        }
+    if not raw_phone:
+        return {
+            "success": False,
+            "message": "Phone number is required (at least 7 digits) before booking. Please ask the user for their phone number first.",
+            "data": None,
+        }
+    if len(raw_phone) > 20:
+        return {
+            "success": False,
+            "message": (
+                "Invalid phone number (exceeds 20 characters). Please provide a valid phone number "
+                "(for example, an 11-digit Pakistani number like 03001234567 or +923001234567)."
+            ),
+            "data": None,
+        }
+    normalized_phone = strict_normalize_phone(raw_phone) if raw_phone else None
+    if normalized_phone is None:
+        return {
+            "success": False,
+            "message": (
+                "Please provide a valid phone number (for example, an 11-digit Pakistani number "
+                "like 03001234567 or +923001234567). For an international number, start with + "
+                "and the country code."
+            ),
             "data": None,
         }
 
-    raw_email = customer_email.strip() if customer_email else ""
+    if not raw_email:
+        return {
+            "success": False,
+            "message": "Email address is required before booking. Please ask the user for their email address first.",
+            "data": None,
+        }
     if len(raw_email) > 254 or not is_valid_email(raw_email):
         return {
             "success": False,
-            "message": "Invalid email address format (max 254 characters).",
+            "message": "Invalid email address format (must contain '@' and a valid domain, max 254 characters). Please ask the user for a valid email address first.",
             "data": None,
         }
 
@@ -309,7 +393,10 @@ def book_appointment(
     if clean_slot not in DAILY_SLOTS:
         return {
             "success": False,
-            "message": f"Invalid time slot '{time_slot}'. Available slots are between 10:00 and 17:30 in 30-minute intervals.",
+            "message": (
+                f"Invalid time slot '{time_slot}'. Available {SLOT_MINUTES}-minute slots are whole hours "
+                f"from {BUSINESS_START} to {LAST_SLOT_START} (ending at {BUSINESS_END} PKT)."
+            ),
             "data": None,
         }
 
@@ -321,9 +408,24 @@ def book_appointment(
             "data": None,
         }
 
-    # 2. Database Insertion under BEGIN IMMEDIATE
+    # 2. Database Insertion under BEGIN IMMEDIATE (with overlap check inside transaction)
     try:
         with get_db(db_path=db_path, write=True) as conn:
+            existing_rows = conn.execute(
+                """
+                SELECT time_slot FROM appointments
+                WHERE date = ? AND status = 'booked'
+                """,
+                (clean_date,),
+            ).fetchall()
+            if any(_slots_overlap(clean_slot, r["time_slot"]) for r in existing_rows):
+                weekday_name = date_val.strftime("%A")
+                return {
+                    "success": False,
+                    "message": f"Slot {weekday_name}, {clean_date} at {clean_slot} is already booked. Please choose another time.",
+                    "data": None,
+                }
+
             ref_code = generate_reference_code(conn)
             created_at = get_utc_now()
             cursor = conn.execute(
@@ -344,7 +446,7 @@ def book_appointment(
                 (
                     ref_code,
                     clean_name,
-                    customer_phone.strip(),
+                    normalized_phone,
                     customer_email.strip().lower(),
                     clean_service,
                     clean_date,
@@ -439,10 +541,7 @@ def cancel_appointment(
             if not row:
                 return {"success": False, "message": GENERIC_MISMATCH_MSG, "data": None}
 
-            phone_matches = phones_match(contact_input, row["customer_phone"])
-            email_matches = bool(norm_contact_email == row["customer_email"].strip().lower())
-
-            if not (phone_matches or email_matches):
+            if not _verify_booking_contact(contact_input, row["customer_phone"], row["customer_email"]):
                 return {"success": False, "message": GENERIC_MISMATCH_MSG, "data": None}
 
             conn.execute(
@@ -450,7 +549,16 @@ def cancel_appointment(
                 (row["id"],),
             )
 
-            return {
+            notify_payload = {
+                "reference_code": clean_ref,
+                "customer_name": row["customer_name"],
+                "customer_email": row["customer_email"],
+                "customer_phone": row["customer_phone"],
+                "service_type": row["service_type"],
+                "date": row["date"],
+                "time_slot": row["time_slot"],
+            }
+            result_payload = {
                 "success": True,
                 "message": f"Appointment {clean_ref} has been successfully canceled.",
                 "data": {
@@ -460,6 +568,9 @@ def cancel_appointment(
                     "time_slot": row["time_slot"],
                 },
             }
+
+        notify_async(notify_payload, event_type="cancelled")
+        return result_payload
     except Exception as exc:
         return {
             "success": False,
@@ -490,36 +601,12 @@ def reschedule_appointment(
     if not reference_code or not verification_contact:
         return {"success": False, "message": GENERIC_MISMATCH_MSG, "data": None}
 
-    # Validate target date and slot
-    date_val = parse_and_validate_date(new_date)
-    if isinstance(date_val, str):
-        return {"success": False, "message": date_val, "data": None}
-
-    clean_new_date = new_date.strip()
-    clean_new_slot = new_time_slot.strip() if new_time_slot else ""
-
-    if clean_new_slot not in DAILY_SLOTS:
-        return {
-            "success": False,
-            "message": f"Invalid time slot '{new_time_slot}'. Available slots are between 10:00 and 17:30 in 30-minute intervals.",
-            "data": None,
-        }
-
-    now_pkt = get_now_pkt()
-    if date_val.date() == now_pkt.date() and clean_new_slot <= now_pkt.strftime("%H:%M"):
-        return {
-            "success": False,
-            "message": f"Time slot {clean_new_slot} has already passed for today.",
-            "data": None,
-        }
-
     clean_ref = reference_code.strip().upper()
     contact_input = verification_contact.strip()
-    norm_contact_email = contact_input.lower()
 
     try:
         with get_db(db_path=db_path, write=True) as conn:
-            # 1. Verify existing active booking
+            # 1. Verify existing active booking FIRST (enumeration-safe)
             row = conn.execute(
                 """
                 SELECT * FROM appointments 
@@ -531,22 +618,53 @@ def reschedule_appointment(
             if not row:
                 return {"success": False, "message": GENERIC_MISMATCH_MSG, "data": None}
 
-            phone_matches = phones_match(contact_input, row["customer_phone"])
-            email_matches = bool(norm_contact_email == row["customer_email"].strip().lower())
-
-            if not (phone_matches or email_matches):
+            if not _verify_booking_contact(contact_input, row["customer_phone"], row["customer_email"]):
                 return {"success": False, "message": GENERIC_MISMATCH_MSG, "data": None}
 
-            # 2. Check if target slot is already occupied
-            conflict = conn.execute(
-                """
-                SELECT id FROM appointments 
-                WHERE date = ? AND time_slot = ? AND status = 'booked'
-                """,
-                (clean_new_date, clean_new_slot),
-            ).fetchone()
+            # 2. Validate target date and slot
+            date_val = parse_and_validate_date(new_date)
+            if isinstance(date_val, str):
+                return {"success": False, "message": date_val, "data": None}
 
-            if conflict:
+            clean_new_date = new_date.strip()
+            clean_new_slot = new_time_slot.strip() if new_time_slot else ""
+
+            if clean_new_slot not in DAILY_SLOTS:
+                return {
+                    "success": False,
+                    "message": (
+                        f"Invalid time slot '{new_time_slot}'. Available {SLOT_MINUTES}-minute slots are whole hours "
+                        f"from {BUSINESS_START} to {LAST_SLOT_START} (ending at {BUSINESS_END} PKT)."
+                    ),
+                    "data": None,
+                }
+
+            now_pkt = get_now_pkt()
+            if date_val.date() == now_pkt.date() and clean_new_slot <= now_pkt.strftime("%H:%M"):
+                return {
+                    "success": False,
+                    "message": f"Time slot {clean_new_slot} has already passed for today.",
+                    "data": None,
+                }
+
+            # Reject rescheduling to the exact same slot
+            if clean_new_date == row["date"] and clean_new_slot == row["time_slot"]:
+                return {
+                    "success": False,
+                    "message": f"Appointment {clean_ref} is already scheduled for {clean_new_date} at {clean_new_slot}. Please choose a different date or time.",
+                    "data": None,
+                }
+
+            # 3. Check if target slot is occupied or overlapped by another active booking
+            existing_rows = conn.execute(
+                """
+                SELECT id, time_slot FROM appointments 
+                WHERE date = ? AND status = 'booked' AND id != ?
+                """,
+                (clean_new_date, row["id"]),
+            ).fetchall()
+
+            if any(_slots_overlap(clean_new_slot, r["time_slot"]) for r in existing_rows):
                 return {
                     "success": False,
                     "message": f"Target slot {clean_new_date} at {clean_new_slot} is already booked.",
@@ -653,7 +771,7 @@ BOOKING_TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "check_available_slots",
-            "description": "Check available 30-minute appointment slots for a given date (10:00 to 17:30 PKT).",
+            "description": f"Check available {SLOT_MINUTES}-minute appointment slots for a given date ({BUSINESS_START} to {LAST_SLOT_START} PKT, ending {BUSINESS_END}).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -697,7 +815,7 @@ BOOKING_TOOLS_SCHEMA: List[Dict[str, Any]] = [
                     },
                     "time_slot": {
                         "type": "string",
-                        "description": "Time slot in HH:MM format between 10:00 and 17:30.",
+                        "description": f"Time slot in HH:MM format between {BUSINESS_START} and {LAST_SLOT_START} (whole hours only).",
                     },
                 },
                 "required": [
@@ -754,7 +872,7 @@ BOOKING_TOOLS_SCHEMA: List[Dict[str, Any]] = [
                     },
                     "new_time_slot": {
                         "type": "string",
-                        "description": "New appointment time slot in HH:MM format between 10:00 and 17:30.",
+                        "description": f"New appointment time slot in HH:MM format between {BUSINESS_START} and {LAST_SLOT_START} (whole hours only).",
                     },
                 },
                 "required": [

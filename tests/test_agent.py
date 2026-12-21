@@ -86,10 +86,13 @@ class FakeGroqClient:
 
 @pytest.fixture
 def temp_db(tmp_path: Path, monkeypatch):
-    """Provides isolated temporary database and monkeypatches DB_PATH."""
+    """Provides isolated temporary database and monkeypatches DB_PATH and provider env defaults."""
     db_file = tmp_path / "test_isolated_agent.db"
     init_db(db_file)
     monkeypatch.setenv("DB_PATH", str(db_file))
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    monkeypatch.delenv("GROQ_FALLBACK_MODEL", raising=False)
     return str(db_file)
 
 
@@ -101,12 +104,13 @@ def test_full_booking_flow_with_confirmation(temp_db):
     Agent executes book_appointment when user_confirmed=true,
     creating a 'booked' row in SQLite.
     """
+    future_date = (datetime.now() + timedelta(days=5)).strftime("%Y-%m-%d")
     book_args = {
         "customer_name": "Alice Smith",
         "customer_phone": "03001234567",
         "customer_email": "alice@example.com",
         "service_type": "RAG Systems",
-        "date": "2026-12-10",
+        "date": future_date,
         "time_slot": "11:00",
         "user_confirmed": True,
     }
@@ -118,7 +122,7 @@ def test_full_booking_flow_with_confirmation(temp_db):
             tool_calls=[FakeToolCall("call_1", "book_appointment", json.dumps(book_args))]
         ),
         FakeCompletionResponse(
-            content="Your appointment for RAG Systems on 2026-12-10 at 11:00 has been booked."
+            content=f"Your appointment for RAG Systems on {future_date} at 11:00 has been booked."
         ),
     ]
 
@@ -127,7 +131,7 @@ def test_full_booking_flow_with_confirmation(temp_db):
 
     result = agent.handle_message(
         session_id="session-booking-01",
-        user_text="Yes, please confirm the booking for Alice.",
+        user_text="Yes, please confirm the booking for Alice (03001234567, alice@example.com).",
     )
 
     assert result["escalated"] is False
@@ -140,8 +144,9 @@ def test_full_booking_flow_with_confirmation(temp_db):
         row = conn.execute(
             """
             SELECT * FROM appointments 
-            WHERE date = '2026-12-10' AND time_slot = '11:00' AND status = 'booked'
-            """
+            WHERE date = ? AND time_slot = '11:00' AND status = 'booked'
+            """,
+            (future_date,),
         ).fetchone()
         assert row is not None
         assert row["customer_name"] == "Alice Smith"
@@ -180,7 +185,7 @@ def test_confirmation_gate_blocks_booking_without_confirmation(temp_db):
 
     result = agent.handle_message(
         session_id="session-booking-gate",
-        user_text="Book Bob for Custom AI Solutions on 2026-12-12 at 14:00",
+        user_text="Yes, please proceed with Bob on 2026-12-12 at 14:00",
     )
 
     assert result["escalated"] is False
@@ -281,7 +286,7 @@ def test_escalate_to_human_records_in_call_logs(temp_db):
     session_id = "session-escalate-01"
     result = agent.handle_message(
         session_id=session_id,
-        user_text="Can I get a discount for a large enterprise project?",
+        user_text="Can I get a discount for a large enterprise project? Please connect me to a human.",
     )
 
     assert result["escalated"] is True
@@ -348,12 +353,10 @@ def test_groq_error_retry_success(temp_db):
     assert result["reply"] == "Recovered after temporary error!"
 
 
-def test_groq_double_failure_returns_fallback_and_escalates(temp_db):
-    """Two consecutive Groq failures return friendly fallback and mark escalated."""
-    responses = [
-        RuntimeError("First failure"),
-        RuntimeError("Second failure"),
-    ]
+def test_groq_double_failure_returns_fallback_and_escalates(temp_db, monkeypatch):
+    """Exhausting all retries across Tier 1 and Tier 2 (6 total attempts) returns friendly fallback and marks escalated."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    responses = [RuntimeError(f"Failure {i}") for i in range(6)]
 
     client = FakeGroqClient(responses)
     agent = Agent(client=client)
@@ -363,7 +366,7 @@ def test_groq_double_failure_returns_fallback_and_escalates(temp_db):
         user_text="Hello agent",
     )
 
-    assert len(client.recorded_calls) == 2
+    assert len(client.recorded_calls) == 6
     assert result["escalated"] is True
     assert result["reply"] == "I'm having trouble right now, our team will contact you"
 
@@ -488,13 +491,14 @@ def test_booking_validates_at_tool_layer_even_if_check_slots_skipped(temp_db):
       (IntegrityError caught inside book_appointment) without crashing the agent.
     - An invalid slot (bad date) is also rejected cleanly.
     """
+    future_d = (datetime.now() + timedelta(days=5)).strftime("%Y-%m-%d")
     good_args = {
         "customer_name": "Zara Khan",
         "customer_phone": "03331234567",
         "customer_email": "zara@example.com",
         "service_type": "Full-Stack Web Dev",
-        "date": "2026-12-20",
-        "time_slot": "10:00",
+        "date": future_d,
+        "time_slot": "11:00",
         "user_confirmed": True,
     }
 
@@ -504,14 +508,14 @@ def test_booking_validates_at_tool_layer_even_if_check_slots_skipped(temp_db):
             tool_calls=[FakeToolCall("call_book_ok", "book_appointment", json.dumps(good_args))]
         ),
         FakeCompletionResponse(
-            content="Your appointment has been booked for 10:00 AM on 20 December 2026."
+            content=f"Your appointment has been booked for 11:00 AM on {future_d}."
         ),
     ]
     client_ok = FakeGroqClient(responses_ok)
     agent_ok = Agent(client=client_ok)
     result_ok = agent_ok.handle_message(
         session_id="session-skip-check-01",
-        user_text="Book me straight away.",
+        user_text="Yes, book me straight away. My phone is 03001112233 and email is zara@example.com.",
     )
     assert result_ok["escalated"] is False
     assert "booked" in result_ok["reply"].lower() or result_ok["reply"] != ""
@@ -519,7 +523,8 @@ def test_booking_validates_at_tool_layer_even_if_check_slots_skipped(temp_db):
     # Verify DB row created
     with get_db(db_path=temp_db) as conn:
         row = conn.execute(
-            "SELECT * FROM appointments WHERE date='2026-12-20' AND time_slot='10:00' AND status='booked'"
+            "SELECT * FROM appointments WHERE date=? AND time_slot='11:00' AND status='booked'",
+            (future_d,),
         ).fetchone()
         assert row is not None
         assert row["customer_name"] == "Zara Khan"
@@ -538,7 +543,7 @@ def test_booking_validates_at_tool_layer_even_if_check_slots_skipped(temp_db):
     agent_dup = Agent(client=client_dup)
     result_dup = agent_dup.handle_message(
         session_id="session-skip-check-02",
-        user_text="Book me on the same slot.",
+        user_text="Yes, book me on the same slot. Phone 03001112233, email ali@example.com.",
     )
     # Agent must NOT crash; it should return the second turn's reply
     assert result_dup["escalated"] is False
@@ -548,7 +553,8 @@ def test_booking_validates_at_tool_layer_even_if_check_slots_skipped(temp_db):
     # Confirm no second row was inserted
     with get_db(db_path=temp_db) as conn:
         count = conn.execute(
-            "SELECT COUNT(*) FROM appointments WHERE date='2026-12-20' AND time_slot='10:00'"
+            "SELECT COUNT(*) FROM appointments WHERE date=? AND time_slot='11:00'",
+            (future_d,),
         ).fetchone()[0]
         assert count == 1  # still only the original booking
 
@@ -566,7 +572,7 @@ def test_booking_validates_at_tool_layer_even_if_check_slots_skipped(temp_db):
     agent_bad = Agent(client=client_bad)
     result_bad = agent_bad.handle_message(
         session_id="session-skip-check-03",
-        user_text="Book on a weird date.",
+        user_text="Yes, book on a weird date. Phone 03001112233, email zara@example.com.",
     )
     assert result_bad["escalated"] is False
     assert result_bad["reply"] != ""
@@ -689,7 +695,7 @@ def test_agent_handle_message_and_run_agent_deduplicate_repetitive_reply(temp_db
     agent = Agent(client=client)
 
     result = run_agent(
-        user_text="I want to book an appointment for Custom AI Solutions",
+        user_text="What dates are available for Custom AI Solutions?",
         session_id="session-rep-loop-01",
         agent=agent,
     )
@@ -820,7 +826,7 @@ def test_tools_return_exact_weekday_name_for_dates(temp_db):
         customer_email="alice@example.com",
         service_type="Custom AI Solutions",
         date=test_date,
-        time_slot="10:00",
+        time_slot="11:00",
         db_path=temp_db,
     )
     assert book_res["success"] is True
@@ -914,7 +920,7 @@ def test_agent_blocks_premature_confirmation_when_phone_or_email_missing(temp_db
 
     r1 = agent.handle_message(
         session_id="session-missing-contact",
-        user_text="Book Custom AI Solutions for Alice on 2026-12-02 at 10:00 AM.",
+        user_text="Confirm my request for Alice on 2026-12-02 at 10:00 AM.",
     )
     assert "_____" not in r1["reply"]
     assert "please confirm" not in r1["reply"].lower()
@@ -1008,7 +1014,7 @@ def test_session_memory_stores_cleaned_reply_not_leaked_reasoning(temp_db):
 
     res = agent.handle_message(
         session_id="session-leak-memory",
-        user_text="I want to book an appointment.",
+        user_text="What dates are available?",
     )
 
     assert "We need to respond" not in res["reply"]
@@ -1073,3 +1079,1771 @@ def test_cancel_confirmation_repairs_garbled_or_truncated_reply(temp_db):
     assert "..." not in res["reply"]
     assert ref_code in res["reply"]
     assert "canceled" in res["reply"].lower()
+
+
+def test_system_prompt_enforces_step_by_step_6_fields_and_summary():
+    """System prompt requires Name -> Service -> Date -> Time -> Phone Number -> Email Address and summary before booking."""
+    from app.agent import build_system_prompt
+
+    prompt = build_system_prompt()
+    assert "Name -> Service -> Date -> Time -> Phone Number -> Email Address" in prompt
+    assert "Never skip Phone or Email" in prompt
+    assert "yes/no" in prompt
+
+
+def test_agent_blocks_llm_fabricated_booking_without_user_contacts_or_confirmation(temp_db):
+    """Even if the LLM fabricates phone/email and user_confirmed=True, Agent must block booking."""
+    fabricated_args = {
+        "customer_name": "Abdullah",
+        "customer_phone": "1234567",
+        "customer_email": "customer@example.com",
+        "service_type": "Workflow Automation",
+        "date": "2026-12-21",
+        "time_slot": "17:30",
+        "user_confirmed": True,
+    }
+    responses = [
+        FakeCompletionResponse(
+            tool_calls=[FakeToolCall("call_fab", "book_appointment", json.dumps(fabricated_args))]
+        ),
+        FakeCompletionResponse(
+            content="Your appointment is confirmed! Reference code: APT-FAKE99."
+        ),
+    ]
+    client = FakeGroqClient(responses)
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="session-block-fab",
+        user_text="5:30 PM",
+    )
+
+    assert res["booking"] is None
+    assert "APT-FAKE99" not in res["reply"]
+    assert "phone" in res["reply"].lower()
+    with get_db(db_path=temp_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0]
+        assert count == 0
+
+
+class _MockGroqHttpError(Exception):
+    def __init__(self, message: str, status_code: int, body: Optional[dict] = None, headers: Optional[dict] = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body or {}
+        self.headers = headers or {}
+
+
+def test_tool_use_failed_retries_at_temp_zero_and_completes_booking(temp_db, monkeypatch):
+    """tool_use_failed once -> retries with temperature=0 -> booking completes once."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    book_args = {
+        "customer_name": "Sara Ali",
+        "customer_phone": "03001234567",
+        "customer_email": "sara@example.com",
+        "service_type": "RAG Systems",
+        "date": "2026-12-22",
+        "time_slot": "14:00",
+        "user_confirmed": True,
+    }
+    err = _MockGroqHttpError(
+        "Failed to call a function",
+        status_code=400,
+        body={"error": {"code": "tool_use_failed"}},
+    )
+    responses = [
+        err,
+        FakeCompletionResponse(tool_calls=[FakeToolCall("call_1", "book_appointment", json.dumps(book_args))]),
+        FakeCompletionResponse(content="Your RAG Systems appointment is confirmed."),
+    ]
+    client = FakeGroqClient(responses)
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="sess-tool-use-retry",
+        user_text="Yes, confirm my booking (03001234567, sara@example.com).",
+    )
+
+    assert res["escalated"] is False
+    assert res["booking"] is not None
+    assert client.recorded_calls[0]["temperature"] == 0.2
+    assert client.recorded_calls[1]["temperature"] == 0.0
+    assert "confirmed" in res["reply"].lower()
+    with get_db(db_path=temp_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM appointments WHERE status = 'booked'").fetchone()[0]
+        assert count == 1
+
+
+def test_tool_use_failed_exhausts_primary_and_succeeds_on_fallback_model(temp_db, monkeypatch):
+    """tool_use_failed on all 3 primary attempts -> succeeds on GROQ_FALLBACK_MODEL."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.setenv("GROQ_MODEL", "primary-model")
+    monkeypatch.setenv("GROQ_FALLBACK_MODEL", "fallback-model")
+    book_args = {
+        "customer_name": "Bilal Khan",
+        "customer_phone": "03001234567",
+        "customer_email": "bilal@example.com",
+        "service_type": "Custom AI Solutions",
+        "date": "2026-12-23",
+        "time_slot": "11:00",
+        "user_confirmed": True,
+    }
+    err = _MockGroqHttpError(
+        "Failed to call a function",
+        status_code=400,
+        body={"error": {"code": "tool_use_failed"}},
+    )
+    responses = [
+        err,
+        err,
+        err,
+        FakeCompletionResponse(tool_calls=[FakeToolCall("call_fb", "book_appointment", json.dumps(book_args))]),
+        FakeCompletionResponse(content="Booked on fallback model."),
+    ]
+    client = FakeGroqClient(responses)
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="sess-fallback-ok",
+        user_text="Yes, book it (03001234567, bilal@example.com).",
+    )
+
+    assert res["escalated"] is False
+    assert res["booking"] is not None
+    assert client.recorded_calls[0]["model"] == "primary-model"
+    assert client.recorded_calls[3]["model"] == "fallback-model"
+    assert client.recorded_calls[3]["temperature"] == 0.0
+    with get_db(db_path=temp_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM appointments WHERE status = 'booked'").fetchone()[0]
+        assert count == 1
+
+
+def test_all_attempts_and_fallback_fail_escalates_in_call_logs(temp_db, monkeypatch):
+    """When Tier 1 (3 attempts) and Tier 2 (3 attempts) all fail with 503 outage before any tool runs, escalates=1 in call_logs."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.setenv("GROQ_MODEL", "primary-model")
+    monkeypatch.setenv("GROQ_FALLBACK_MODEL", "fallback-model")
+    err = _MockGroqHttpError(
+        "Service unavailable",
+        status_code=503,
+        body={"error": {"code": "service_unavailable"}},
+    )
+    client = FakeGroqClient([err] * 6)
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="sess-all-fail",
+        user_text="Yes, book it.",
+    )
+
+    assert len(client.recorded_calls) == 6
+    assert res["escalated"] is True
+    assert res["reply"] == "I'm having trouble right now, our team will contact you"
+    with get_db(db_path=temp_db) as conn:
+        row = conn.execute(
+            "SELECT escalated FROM call_logs WHERE session_id = ?",
+            ("sess-all-fail",),
+        ).fetchone()
+    assert row is not None and row["escalated"] == 1
+
+
+def test_post_booking_final_reply_failure_returns_deterministic_confirmation_no_escalation(temp_db, monkeypatch):
+    """If book_appointment succeeds and final-reply LLM calls fail across all tiers, return deterministic reply with ref code and NO escalation."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    book_args = {
+        "customer_name": "Nadia Malik",
+        "customer_phone": "03001234567",
+        "customer_email": "nadia@example.com",
+        "service_type": "Workflow Automation",
+        "date": "2026-12-24",
+        "time_slot": "16:00",
+        "user_confirmed": True,
+    }
+    responses = [
+        FakeCompletionResponse(tool_calls=[FakeToolCall("call_ok", "book_appointment", json.dumps(book_args))]),
+        RuntimeError("Post-tool Groq 500 error 1"),
+        RuntimeError("Post-tool Groq 500 error 2"),
+        RuntimeError("Post-tool Groq 500 error 3"),
+        RuntimeError("Post-tool Groq 500 error 4"),
+        RuntimeError("Post-tool Groq 500 error 5"),
+        RuntimeError("Post-tool Groq 500 error 6"),
+    ]
+    client = FakeGroqClient(responses)
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="sess-post-tool-fail",
+        user_text="Yes, confirm (03001234567, nadia@example.com).",
+    )
+
+    assert res["escalated"] is False
+    assert res["booking"] is not None
+    ref = res["booking"]["reference_code"]
+    assert ref in res["reply"]
+    assert "4:00 PM PKT" in res["reply"]
+    assert "Workflow Automation" in res["reply"]
+    assert "trouble right now" not in res["reply"].lower()
+    with get_db(db_path=temp_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM appointments WHERE status = 'booked'").fetchone()[0]
+        assert count == 1
+
+
+def test_401_error_is_not_retried(temp_db, monkeypatch):
+    """Deterministic 401 authentication error is not retried on the same tier (1 call per Groq tier)."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    err_401 = _MockGroqHttpError("Invalid API key", status_code=401)
+    client = FakeGroqClient([err_401, err_401, FakeCompletionResponse(content="Should not reach")])
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="sess-401",
+        user_text="Hello",
+    )
+
+    assert len(client.recorded_calls) == 2
+    assert res["escalated"] is True
+    assert res["reply"] == "I'm having trouble right now, our team will contact you"
+
+
+def test_confirmation_gate_still_blocks_after_retry(temp_db, monkeypatch):
+    """Even after a retry, confirmation gate still blocks booking when user_confirmed=false."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    unconf_args = {
+        "customer_name": "Omar Farooq",
+        "customer_phone": "03001234567",
+        "customer_email": "omar@example.com",
+        "service_type": "RAG Systems",
+        "date": "2026-12-25",
+        "time_slot": "12:00",
+        "user_confirmed": False,
+    }
+    err = _MockGroqHttpError(
+        "Failed to call a function",
+        status_code=400,
+        body={"error": {"code": "tool_use_failed"}},
+    )
+    responses = [
+        err,
+        FakeCompletionResponse(tool_calls=[FakeToolCall("call_unconf", "book_appointment", json.dumps(unconf_args))]),
+        FakeCompletionResponse(content="Please confirm (yes/no) if you want me to book this."),
+    ]
+    client = FakeGroqClient(responses)
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="sess-gate-retry",
+        user_text="03001234567, omar@example.com",
+    )
+
+    assert res["booking"] is None
+    with get_db(db_path=temp_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0]
+        assert count == 0
+
+
+def test_groq_failure_logs_traceback_and_masks_pii(temp_db, monkeypatch, caplog):
+    """Failure logs include full traceback and exception class, with raw phone/email masked."""
+    import logging
+
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    caplog.set_level(logging.ERROR, logger="app.agent")
+
+    err_with_pii = _MockGroqHttpError(
+        "Failed for 03001234567 and alice@example.com",
+        status_code=401,
+    )
+    client = FakeGroqClient([err_with_pii, err_with_pii])
+    agent = Agent(client=client)
+
+    agent.handle_message(
+        session_id="sess-log-pii-check",
+        user_text="My phone is 03001234567 and email is alice@example.com",
+    )
+
+    log_text = caplog.text
+    assert "Traceback (most recent call last):" in log_text
+    assert "_MockGroqHttpError" in log_text
+    assert "03001234567" not in log_text
+    assert "alice@example.com" not in log_text
+
+
+def test_429_rate_limit_exhausts_primary_and_succeeds_on_fallback_model(temp_db, monkeypatch):
+    """429 rate_limit_exceeded on all 3 primary attempts falls back to GROQ_FALLBACK_MODEL and completes turn."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.setenv("GROQ_MODEL", "primary-rate-limited-model")
+    monkeypatch.setenv("GROQ_FALLBACK_MODEL", "fallback-model-429")
+
+    err_429 = _MockGroqHttpError(
+        "Rate limit exceeded",
+        status_code=429,
+        body={"error": {"code": "rate_limit_exceeded"}},
+        headers={"Retry-After": "0.1"},
+    )
+    responses = [
+        err_429,
+        err_429,
+        err_429,
+        FakeCompletionResponse(content="Recovered via fallback model after 429 rate limit."),
+    ]
+    client = FakeGroqClient(responses)
+    agent = Agent(client=client)
+
+    res = agent.handle_message(
+        session_id="sess-429-fallback",
+        user_text="Hello, what slots are available tomorrow?",
+    )
+
+    assert len(client.recorded_calls) == 4
+    assert client.recorded_calls[0]["model"] == "primary-rate-limited-model"
+    assert client.recorded_calls[3]["model"] == "fallback-model-429"
+    assert res["escalated"] is False
+    assert res["reply"] == "Recovered via fallback model after 429 rate limit."
+
+
+# ==============================================================================
+# 10. 3-Tier Multi-Provider Failover & Gemini Adapter Tests
+# ==============================================================================
+class _FakeGeminiPart:
+    def __init__(self, text: Optional[str] = None, function_call: Any = None):
+        self.text = text
+        self.function_call = function_call
+
+
+class _FakeGeminiFunctionCall:
+    def __init__(self, name: str, args: Optional[dict] = None):
+        self.name = name
+        self.args = args or {}
+
+
+class _FakeGeminiCandidate:
+    def __init__(self, parts: List[_FakeGeminiPart], finish_reason: str = "STOP"):
+        self.content = type("Content", (), {"parts": parts})()
+        self.finish_reason = finish_reason
+
+
+class _FakeGeminiResponse:
+    def __init__(self, candidates: Optional[List[_FakeGeminiCandidate]] = None):
+        self.candidates = candidates if candidates is not None else []
+
+
+class FakeGeminiClient:
+    def __init__(self, responses: Optional[List[Any]] = None):
+        self.responses = list(responses) if responses else []
+        self.recorded_calls: List[dict] = []
+        self.models = self
+
+    def generate_content(self, **kwargs):
+        self.recorded_calls.append(kwargs)
+        if not self.responses:
+            return _FakeGeminiResponse([_FakeGeminiCandidate([_FakeGeminiPart(text="Default Gemini reply.")])])
+        resp = self.responses.pop(0)
+        if isinstance(resp, Exception):
+            raise resp
+        return resp
+
+
+def test_tier1_and_tier2_fail_gemini_drives_full_booking_flow(temp_db, monkeypatch):
+    """Tier 1 & Tier 2 fail -> Tier 3 (Gemini) handles tool call + confirmation and creates 1 DB row."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_secret_key")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini_test_secret_key")
+
+    err_500 = _MockGroqHttpError("Groq outage", status_code=500)
+    groq_client = FakeGroqClient([err_500] * 6)
+
+    book_args = {
+        "customer_name": "Ayesha Siddiqui",
+        "customer_phone": "03001234567",
+        "customer_email": "ayesha@example.com",
+        "service_type": "RAG Systems",
+        "date": "2026-12-26",
+        "time_slot": "15:00",
+        "user_confirmed": True,
+    }
+    gemini_client = FakeGeminiClient([
+        _FakeGeminiResponse([
+            _FakeGeminiCandidate([
+                _FakeGeminiPart(function_call=_FakeGeminiFunctionCall("book_appointment", book_args))
+            ])
+        ]),
+        _FakeGeminiResponse([
+            _FakeGeminiCandidate([
+                _FakeGeminiPart(text="Your RAG Systems appointment is confirmed for 3:00 PM PKT.")
+            ])
+        ]),
+    ])
+
+    agent = Agent(client=groq_client, gemini_client=gemini_client)
+    res = agent.handle_message(
+        session_id="sess-gemini-book",
+        user_text="Yes, confirm booking for Ayesha (03001234567, ayesha@example.com).",
+    )
+
+    assert res["escalated"] is False
+    assert res["booking"] is not None
+    assert "confirmed" in res["reply"].lower()
+    assert len(gemini_client.recorded_calls) == 2
+    with get_db(db_path=temp_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM appointments WHERE status = 'booked'").fetchone()[0]
+        assert count == 1
+
+
+def test_missing_keys_skip_unconfigured_tiers(temp_db, monkeypatch):
+    """Missing GROQ_API_KEY skips both Groq tiers straight to Gemini; missing GEMINI_API_KEY skips Gemini."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+
+    # 1) GROQ_API_KEY missing -> straight to Gemini
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini_only_key")
+    gemini_client = FakeGeminiClient([
+        _FakeGeminiResponse([_FakeGeminiCandidate([_FakeGeminiPart(text="Answered by Gemini directly.")])])
+    ])
+    agent_g = Agent(gemini_client=gemini_client)
+    res_g = agent_g.handle_message("sess-no-groq", "Hello")
+    assert res_g["reply"] == "Answered by Gemini directly."
+    assert len(gemini_client.recorded_calls) == 1
+
+    # 2) GEMINI_API_KEY missing -> Gemini tier is skipped, all Groq fail -> escalated=1
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_only_key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    groq_client = FakeGroqClient([RuntimeError("fail")] * 6)
+    agent_no_gem = Agent(client=groq_client)
+    res_no_gem = agent_no_gem.handle_message("sess-no-gem", "Hello")
+    assert res_no_gem["escalated"] is True
+    assert res_no_gem["reply"] == "I'm having trouble right now, our team will contact you"
+
+
+def test_gemini_translation_and_response_normalization():
+    """Verify message translation, tool schema stripping, function_call normalization, and blocked/empty errors."""
+    from app.agent import (
+        EmptyResponseError,
+        ProviderResponseError,
+        normalize_gemini_response,
+        translate_messages_to_gemini,
+        translate_tools_to_gemini,
+    )
+    from app.tools import BOOKING_TOOLS_SCHEMA
+
+    messages = [
+        {"role": "system", "content": "System instructions here."},
+        {"role": "user", "content": "Check slots for 2026-12-26"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_abc123",
+                    "type": "function",
+                    "function": {"name": "check_available_slots", "arguments": '{"date": "2026-12-26"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_abc123", "content": '{"success": true, "slots": ["10:00"]}'},
+    ]
+    sys_inst, contents = translate_messages_to_gemini(messages)
+    assert sys_inst == "System instructions here."
+    assert len(contents) == 3
+    assert contents[0].role == "user"
+    assert contents[1].role == "model"
+    assert contents[1].parts[0].function_call.name == "check_available_slots"
+    assert contents[2].role == "user"
+    assert contents[2].parts[0].function_response.name == "check_available_slots"
+
+    gemini_tools = translate_tools_to_gemini(BOOKING_TOOLS_SCHEMA)
+    assert len(gemini_tools) == 1
+    assert len(gemini_tools[0].function_declarations) == len(BOOKING_TOOLS_SCHEMA)
+
+    # Function-call normalization -> JSON string + generated ID
+    fc_resp = _FakeGeminiResponse([
+        _FakeGeminiCandidate([
+            _FakeGeminiPart(function_call=_FakeGeminiFunctionCall("check_available_slots", {"date": "2026-12-26"}))
+        ])
+    ])
+    norm = normalize_gemini_response(fc_resp)
+    assert len(norm.tool_calls) == 1
+    assert norm.tool_calls[0].id.startswith("gemini_call_")
+    assert norm.tool_calls[0].function.name == "check_available_slots"
+    assert json.loads(norm.tool_calls[0].function.arguments) == {"date": "2026-12-26"}
+
+    # Empty candidates & safety finish_reason raise ProviderResponseError / EmptyResponseError
+    with pytest.raises(EmptyResponseError):
+        normalize_gemini_response(_FakeGeminiResponse([]))
+    with pytest.raises(ProviderResponseError):
+        normalize_gemini_response(_FakeGeminiResponse([_FakeGeminiCandidate([], finish_reason="SAFETY")]))
+
+
+def test_mid_turn_tier_switch_keeps_history_consistent(temp_db, monkeypatch):
+    """Tool runs on Tier 1, then Tier 1 & 2 fail on final reply -> Tier 3 (Gemini) finishes turn consistently."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem_test")
+
+    book_args = {
+        "customer_name": "Zainab Tariq",
+        "customer_phone": "03001234567",
+        "customer_email": "zainab@example.com",
+        "service_type": "Custom AI Solutions",
+        "date": "2026-12-27",
+        "time_slot": "13:00",
+        "user_confirmed": True,
+    }
+    err_429 = _MockGroqHttpError("Rate limited", status_code=429)
+    groq_client = FakeGroqClient([
+        FakeCompletionResponse(tool_calls=[FakeToolCall("call_t1", "book_appointment", json.dumps(book_args))]),
+        err_429,
+        err_429,
+        err_429,
+        err_429,
+        err_429,
+        err_429,
+    ])
+    gemini_client = FakeGeminiClient([
+        _FakeGeminiResponse([
+            _FakeGeminiCandidate([
+                _FakeGeminiPart(text="Booked via Tier 1 and confirmed via Tier 3 Gemini.")
+            ])
+        ])
+    ])
+
+    agent = Agent(client=groq_client, gemini_client=gemini_client)
+    res = agent.handle_message(
+        session_id="sess-mid-switch",
+        user_text="Yes, confirm (03001234567, zainab@example.com).",
+    )
+
+    assert res["escalated"] is False
+    assert res["booking"] is not None
+    assert "Tier 3 Gemini" in res["reply"]
+    assert len(gemini_client.recorded_calls) == 1
+    # Ensure Gemini received the function_call and function_response in translated contents
+    gem_contents = gemini_client.recorded_calls[0]["contents"]
+    assert any(
+        getattr(p, "function_response", None) is not None and p.function_response.name == "book_appointment"
+        for c in gem_contents
+        for p in c.parts
+    )
+
+
+def test_circuit_breaker_and_turn_budget(temp_db, monkeypatch):
+    """Circuit breaker skips a rate-limited tier on subsequent calls; per-turn budget stops further attempts."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem_test")
+    monkeypatch.setenv("LLM_CIRCUIT_COOLDOWN_SECONDS", "60")
+
+    err_429 = _MockGroqHttpError("Rate limit", status_code=429)
+    # Turn 1: Tier 1 fails 3x (trips circuit), Tier 2 answers on call 4
+    groq_client = FakeGroqClient([
+        err_429,
+        err_429,
+        err_429,
+        FakeCompletionResponse(content="Tier 2 answered turn 1."),
+        FakeCompletionResponse(content="Tier 2 answered turn 2 directly."),
+    ])
+    gemini_client = FakeGeminiClient([])
+    agent = Agent(client=groq_client, gemini_client=gemini_client)
+
+    r1 = agent.handle_message("sess-cb", "Turn 1")
+    assert r1["reply"] == "Tier 2 answered turn 1."
+    assert len(groq_client.recorded_calls) == 4
+
+    # Turn 2: Tier 1 circuit is open -> skipped immediately, Tier 2 called directly (total calls = 5)
+    r2 = agent.handle_message("sess-cb", "Turn 2")
+    assert r2["reply"] == "Tier 2 answered turn 2 directly."
+    assert len(groq_client.recorded_calls) == 5
+
+    # Per-turn budget already expired -> stops without calling provider
+    monkeypatch.setenv("LLM_TURN_BUDGET_SECONDS", "1.0")
+    ticks = iter([100.0, 200.0, 200.0, 200.0])
+    monkeypatch.setattr("app.agent.time.monotonic", lambda: next(ticks, 200.0))
+    r3 = agent.handle_message("sess-budget", "Turn 3")
+    assert r3["escalated"] is True
+    assert len(groq_client.recorded_calls) == 5
+
+
+def test_gemini_confirmation_gate_and_no_secret_leak_in_logs(temp_db, monkeypatch, caplog):
+    """Gemini tool calls pass through the confirmation gate, and logs never contain API keys or raw PII."""
+    import logging
+
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "SUPER_SECRET_GEMINI_KEY_12345")
+    caplog.set_level(logging.INFO, logger="app.agent")
+
+    unconf_args = {
+        "customer_name": "Hina Khan",
+        "customer_phone": "03001234567",
+        "customer_email": "hina@example.com",
+        "service_type": "RAG Systems",
+        "date": "2026-12-28",
+        "time_slot": "11:00",
+        "user_confirmed": False,
+    }
+    gemini_client = FakeGeminiClient([
+        _FakeGeminiResponse([
+            _FakeGeminiCandidate([
+                _FakeGeminiPart(function_call=_FakeGeminiFunctionCall("book_appointment", unconf_args))
+            ])
+        ]),
+        _FakeGeminiResponse([
+            _FakeGeminiCandidate([
+                _FakeGeminiPart(text="Please confirm (yes/no) before I book.")
+            ])
+        ]),
+    ])
+
+    agent = Agent(gemini_client=gemini_client)
+    res = agent.handle_message("sess-gem-gate", "03001234567, hina@example.com")
+    assert res["booking"] is None
+    with get_db(db_path=temp_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
+
+    assert "SUPER_SECRET_GEMINI_KEY_12345" not in caplog.text
+    assert "03001234567" not in caplog.text
+    assert "hina@example.com" not in caplog.text
+
+
+def test_reschedule_flow_system_prompt_and_no_presuggest(temp_db, monkeypatch):
+    """System prompt reflects 11:00 AM - 9:00 PM 60-min hours and reschedule flow does not pre-suggest dates."""
+    from app.agent import build_system_prompt
+
+    prompt = build_system_prompt()
+    assert "11:00 AM to 9:00 PM" in prompt
+    assert "60-minute" in prompt
+    assert "11:00" in prompt and "20:00" in prompt
+    assert "NEVER call check_available_slots for a date the user has not mentioned" in prompt
+    assert "What new date and time would you like?" in prompt
+
+    client = FakeGroqClient([
+        FakeCompletionResponse(content="Please share the phone number or email address used for booking so I can verify your appointment."),
+        FakeCompletionResponse(content="Thank you, your appointment is verified. What new date and time would you like?"),
+    ])
+    agent = Agent(client=client)
+
+    r1 = agent.handle_message("sess-resched-flow", "I want to reschedule APT-H7K9X2")
+    assert "phone" in r1["reply"].lower() or "email" in r1["reply"].lower()
+    assert r1["tool_calls"] == []
+
+    r2 = agent.handle_message("sess-resched-flow", "03001234567")
+    assert "what new date and time would you like" in r2["reply"].lower()
+    assert all(tc["name"] != "check_available_slots" for tc in r2["tool_calls"])
+
+
+def test_reschedule_confirmation_gate_blocks_unconfirmed(temp_db):
+    """Code-enforced confirmation gate blocks reschedule_appointment when user_confirmed=false."""
+    from app.tools import book_appointment, get_now_pkt
+    from app.database import get_appointment_by_ref
+
+    d1 = (get_now_pkt() + timedelta(days=6)).strftime("%Y-%m-%d")
+    d2 = (get_now_pkt() + timedelta(days=7)).strftime("%Y-%m-%d")
+    b = book_appointment("Test User", "03001234567", "customer@example.com", "RAG Systems", d1, "11:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    unconf_resched = {
+        "reference_code": ref,
+        "verification_contact": "03001234567",
+        "new_date": d2,
+        "new_time_slot": "15:00",
+        "user_confirmed": False,
+    }
+    client = FakeGroqClient([
+        FakeCompletionResponse(tool_calls=[FakeToolCall("call_r_unconf", "reschedule_appointment", json.dumps(unconf_resched))]),
+        FakeCompletionResponse(content="Please confirm (yes/no) if you want to reschedule."),
+    ])
+    agent = Agent(client=client)
+    agent.handle_message("sess-resched-gate", f"Reschedule {ref} to {d2} at 3:00 PM")
+
+    row = get_appointment_by_ref(ref, db_path=temp_db)
+    assert row["status"] == "booked"
+    assert row["date"] == d1
+    assert row["time_slot"] == "11:00"
+
+
+# ==============================================================================
+# 11. tool_use_failed Hardening & Ambiguity Pre-Guard Tests
+# ==============================================================================
+def test_tool_use_failed_every_tier_on_ambiguous_yes_returns_clarifying_no_escalation(temp_db, monkeypatch):
+    """tool_use_failed on every tier with ambiguous 'yes' returns clarifying question and escalated=False."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem_test")
+
+    err = _MockGroqHttpError(
+        "Failed to call a function",
+        status_code=400,
+        body={"error": {"code": "tool_use_failed"}},
+    )
+    groq_client = FakeGroqClient([
+        FakeCompletionResponse(content="Please confirm (yes/no) your request."),
+        err, err, err, err, err, err,
+    ])
+    gemini_client = FakeGeminiClient([err, err, err])
+    agent = Agent(client=groq_client, gemini_client=gemini_client)
+
+    # Turn 1 sets pending_confirmation=True so bare "yes" proceeds to LLM
+    agent.handle_message("sess-ambig-tuf", "I want to do something (03001234567, customer@example.com).")
+    res = agent.handle_message("sess-ambig-tuf", "yes")
+
+    assert res["escalated"] is False
+    assert res["reply"] == "Could you tell me exactly what you would like to do: book, reschedule or cancel?"
+
+
+def test_malformed_failed_generation_never_executes_tool(temp_db, monkeypatch):
+    """A malformed failed_generation containing a fake cancel_appointment call is NEVER executed."""
+    from unittest.mock import patch
+    from app.tools import book_appointment, get_now_pkt
+    from app.database import get_appointment_by_ref
+
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    d1 = (get_now_pkt() + timedelta(days=5)).strftime("%Y-%m-%d")
+    b = book_appointment("Safe User", "03001234567", "customer@example.com", "RAG Systems", d1, "11:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    malformed_err = _MockGroqHttpError(
+        "tool_use_failed",
+        status_code=400,
+        body={
+            "error": {
+                "code": "tool_use_failed",
+                "failed_generation": f'<function=cancel_appointment>{{"reference_code": "{ref}", "verification_contact": "03001234567", "user_confirmed": true}}</function>',
+            }
+        },
+    )
+    client = FakeGroqClient([malformed_err] * 6)
+    agent = Agent(client=client)
+
+    with patch("app.agent.tool_cancel_appointment") as mock_cancel:
+        res = agent.handle_message("sess-no-repair", "yes")
+        mock_cancel.assert_not_called()
+
+    assert res["escalated"] is False
+    assert get_appointment_by_ref(ref, db_path=temp_db)["status"] == "booked"
+
+
+def test_pending_choice_yes_asks_which_one_without_calling_llm_then_option_proceeds(temp_db):
+    """'yes' after '11:00 AM or 12:00 PM?' asks which one without calling LLM; naming '12:00 PM' proceeds."""
+    client = FakeGroqClient([
+        FakeCompletionResponse(content="Would you like 11:00 AM or 12:00 PM?"),
+        FakeCompletionResponse(content="Great, I have noted 12:00 PM. Could you share your phone number?"),
+    ])
+    agent = Agent(client=client)
+
+    r1 = agent.handle_message("sess-choice", "Check slots for tomorrow")
+    assert "11:00 AM or 12:00 PM?" in r1["reply"]
+    assert len(client.recorded_calls) == 1
+
+    # Bare "yes" / "haan" / "ok" must NOT call LLM
+    for bare in ("yes", "haan", "ji", "ok", "sure"):
+        r_bare = agent.handle_message("sess-choice", bare)
+        assert r_bare["reply"] == "Which one would you like: 11:00 AM or 12:00 PM?"
+        assert r_bare["tool_calls"] == []
+        assert len(client.recorded_calls) == 1
+
+    # Naming "12:00 PM" clears pending_choice and calls LLM normally
+    r_pick = agent.handle_message("sess-choice", "12:00 PM")
+    assert len(client.recorded_calls) == 2
+    assert "12:00 PM" in r_pick["reply"]
+
+
+def test_bare_yes_with_nothing_pending_returns_clarifying_question_without_llm(temp_db):
+    """Bare 'yes' with no pending confirmation or choice returns clarifying question with 0 LLM/tool calls."""
+    client = FakeGroqClient([
+        FakeCompletionResponse(content="Should not be reached."),
+    ])
+    agent = Agent(client=client)
+
+    res = agent.handle_message("sess-bare-yes", "yes")
+    assert res["escalated"] is False
+    assert res["tool_calls"] == []
+    assert len(client.recorded_calls) == 0
+    assert res["reply"] == "Could you tell me exactly what you would like to do: book, reschedule or cancel?"
+
+
+def test_genuine_outage_across_all_tiers_before_tool_still_escalates(temp_db, monkeypatch):
+    """Genuine outage across all tiers before any tool ran still escalates."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
+    monkeypatch.setenv("GEMINI_API_KEY", "gem_test")
+
+    outage = _MockGroqHttpError("Service unavailable", status_code=503)
+    groq_client = FakeGroqClient([outage] * 6)
+    gemini_client = FakeGeminiClient([outage] * 3)
+    agent = Agent(client=groq_client, gemini_client=gemini_client)
+
+    res = agent.handle_message("sess-genuine-outage", "What slots are available tomorrow?")
+    assert res["escalated"] is True
+    assert res["reply"] == "I'm having trouble right now, our team will contact you"
+
+
+def test_booking_succeeded_then_outage_returns_deterministic_confirmation(temp_db, monkeypatch):
+    """If booking succeeded and all tiers then suffer an outage on final reply, return deterministic confirmation."""
+    from app.tools import get_now_pkt
+
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    future_date = (get_now_pkt() + timedelta(days=6)).strftime("%Y-%m-%d")
+    book_args = {
+        "customer_name": "Sana Tariq",
+        "customer_phone": "03001234567",
+        "customer_email": "customer@example.com",
+        "service_type": "RAG Systems",
+        "date": future_date,
+        "time_slot": "14:00",
+        "user_confirmed": True,
+    }
+    outage = _MockGroqHttpError("Service unavailable", status_code=503)
+    groq_client = FakeGroqClient([
+        FakeCompletionResponse(tool_calls=[FakeToolCall("c_ok", "book_appointment", json.dumps(book_args))]),
+        outage, outage, outage, outage, outage, outage,
+    ])
+    agent = Agent(client=groq_client)
+
+    res = agent.handle_message(
+        "sess-book-then-outage",
+        "Yes, confirm (03001234567, customer@example.com).",
+    )
+    assert res["escalated"] is False
+    assert res["booking"] is not None
+    assert res["booking"]["reference_code"] in res["reply"]
+    assert "2:00 PM PKT" in res["reply"]
+
+
+def test_reschedule_summary_does_not_append_phone_question(temp_db):
+    """During reschedule flow, summary with yes/no must not append a phone/email question."""
+    client = FakeGroqClient([
+        FakeCompletionResponse(content="Thank you. What new date and time would you like?"),
+        FakeCompletionResponse(
+            content="Your appointment will be moved to Saturday, 2026-12-26 at 2:00 PM PKT. Please confirm (yes/no)."
+        ),
+    ])
+    agent = Agent(client=client)
+
+    agent.handle_message("sess-resched-sum", "I want to reschedule APT-H7K9X2, my email is customer@example.com")
+    res = agent.handle_message("sess-resched-sum", "2026-12-26 at 2:00 PM")
+
+    assert "please confirm (yes/no)" in res["reply"].lower()
+    assert "phone" not in res["reply"].lower()
+    assert "share your" not in res["reply"].lower()
+
+
+def test_bare_affirmative_mid_flow_gives_contextual_clarify_not_menu(temp_db):
+    """Bare yes/ok mid-flow after a time/date prompt asks a contextual question instead of the top-level menu."""
+    client = FakeGroqClient([
+        FakeCompletionResponse(content="We have 11:00 AM, 12:00 PM, and 2:00 PM available. Which time works best for you?"),
+    ])
+    agent = Agent(client=client)
+
+    r1 = agent.handle_message("sess-mid-ctx", "Check slots for tomorrow")
+    assert "which time" in r1["reply"].lower()
+    assert len(client.recorded_calls) == 1
+
+    for bare in ("yes", "ok", "haan", "ji", "sure"):
+        r_bare = agent.handle_message("sess-mid-ctx", bare)
+        assert r_bare["escalated"] is False
+        assert r_bare["tool_calls"] == []
+        assert len(client.recorded_calls) == 1
+        assert r_bare["reply"] == "Which time slot would you like?"
+        assert "book, reschedule or cancel" not in r_bare["reply"].lower()
+
+
+# ==============================================================================
+# 12. Escalation Allow-List, Filler Normalizer & Reschedule Summary Tests
+# ==============================================================================
+def test_normalize_leading_fillers_unit():
+    """normalize_leading_fillers strips leading whole fillers only when real content remains, never 'no'/'nahi'."""
+    from app.agent import normalize_leading_fillers
+
+    assert normalize_leading_fillers("okay no problem 4:00 PM") == "4:00 PM"
+    assert normalize_leading_fillers("theek hai 4 baje") == "4 baje"
+    assert normalize_leading_fillers("no 4 PM") == "no 4 PM"
+    assert normalize_leading_fillers("nahi") == "nahi"
+    assert normalize_leading_fillers("I want to book RAG Systems") == "I want to book RAG Systems"
+
+
+def test_leading_filler_normalized_and_reaches_next_step_even_after_tool_use_failed(temp_db, monkeypatch):
+    """'okay no problem 4:00 PM' reaches next step without escalation, even if Tier 1 raises tool_use_failed."""
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    err_tuf = _MockGroqHttpError(
+        "Failed to call a function",
+        status_code=400,
+        body={"error": {"code": "tool_use_failed"}},
+    )
+    client = FakeGroqClient([
+        err_tuf,
+        FakeCompletionResponse(content="Got 4:00 PM. Could you please share your phone number?"),
+    ])
+    agent = Agent(client=client)
+
+    res = agent.handle_message("sess-filler-tuf", "okay no problem 4:00 PM")
+    assert res["escalated"] is False
+    assert "trouble right now" not in res["reply"].lower()
+    assert "phone number" in res["reply"].lower()
+    # Normalized user text was sent to the model
+    user_msgs_sent = [m["content"] for m in client.recorded_calls[0]["messages"] if m.get("role") == "user"]
+    assert user_msgs_sent[-1] == "4:00 PM"
+
+
+def test_escalate_to_human_blocked_on_polite_filler_and_allowed_on_human_request(temp_db):
+    """escalate_to_human is blocked on 'no problem'/'theek hai' (escalated=0) and allowed on explicit human requests."""
+    # 1) Blocked on "no problem, I want to book" when model wrongly tries escalate_to_human
+    client_blocked = FakeGroqClient([
+        FakeCompletionResponse(
+            tool_calls=[FakeToolCall("call_bad_esc", "escalate_to_human", json.dumps({"reason": "filler"}))]
+        ),
+        FakeCompletionResponse(content="How can I help you with your appointment?"),
+    ])
+    agent_b = Agent(client=client_blocked)
+    res_b = agent_b.handle_message("sess-esc-blocked", "no problem, what are your hours?")
+    assert res_b["escalated"] is False
+    # Verify tool result sent back to model
+    tool_msgs = [m for m in client_blocked.recorded_calls[1]["messages"] if m.get("role") == "tool"]
+    assert "Escalation not needed. Continue helping the user." in tool_msgs[0]["content"]
+    with get_db(db_path=temp_db) as conn:
+        row = conn.execute("SELECT escalated FROM call_logs WHERE session_id = ?", ("sess-esc-blocked",)).fetchone()
+        assert row["escalated"] == 0
+
+    # 2) Allowed on explicit English & Roman Urdu human requests (including filler + human request)
+    for idx, msg in enumerate([
+        "connect me to a human",
+        "mujhe insaan se baat karni hai",
+        "agent se baat karao",
+        "no problem, but connect me to a human",
+    ]):
+        sid = f"sess-esc-ok-{idx}"
+        client_ok = FakeGroqClient([
+            FakeCompletionResponse(
+                tool_calls=[FakeToolCall(f"call_ok_{idx}", "escalate_to_human", json.dumps({"reason": "User asked for human"}))]
+            ),
+            FakeCompletionResponse(content="Connecting you to a human specialist."),
+        ])
+        agent_ok = Agent(client=client_ok)
+        res_ok = agent_ok.handle_message(sid, msg)
+        assert res_ok["escalated"] is True, f"Expected escalation for: {msg}"
+        with get_db(db_path=temp_db) as conn:
+            row = conn.execute("SELECT escalated FROM call_logs WHERE session_id = ?", (sid,)).fetchone()
+            assert row["escalated"] == 1
+
+
+def test_filler_only_and_pending_confirmation_no_problem(temp_db):
+    """Filler-only with nothing pending gets deterministic reply (0 LLM calls); 'no problem' on pending confirm asks yes/no."""
+    client = FakeGroqClient([
+        FakeCompletionResponse(
+            content="Please confirm (yes/no) your RAG Systems booking for Alice on 2026-12-26 at 2:00 PM."
+        ),
+    ])
+    agent = Agent(client=client)
+
+    # 1) Filler-only with nothing pending
+    for filler in ("no problem", "theek hai"):
+        r_f = agent.handle_message(f"sess-filler-{filler}", filler)
+        assert r_f["escalated"] is False
+        assert r_f["reply"] == "Sure. Would you like to book, reschedule or cancel an appointment?"
+        assert len(client.recorded_calls) == 0
+
+    # 2) Set pending_confirmation=True on a session, then send "no problem"
+    agent.handle_message("sess-pend-filler", "Confirm my summary for Alice on 2026-12-26 at 2:00 PM, 03001234567, customer@example.com")
+    assert len(client.recorded_calls) == 1
+
+    r_np = agent.handle_message("sess-pend-filler", "no problem")
+    assert r_np["escalated"] is False
+    assert r_np["reply"] == "Please answer yes to confirm or no to cancel."
+    assert len(client.recorded_calls) == 1
+
+
+def test_reschedule_summary_after_verification_built_in_code_no_phone_or_email(temp_db):
+    """Verified reschedule with user_confirmed=False returns code-built fixed template without phone/email requests."""
+    from app.tools import book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=5)).strftime("%Y-%m-%d")
+    d2 = (get_now_pkt() + timedelta(days=6)).strftime("%Y-%m-%d")
+    b = book_appointment("Zara Ali", "03001234567", "customer@example.com", "RAG Systems", d1, "11:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    unconf_args = {
+        "reference_code": ref,
+        "verification_contact": "customer@example.com",
+        "new_date": d2,
+        "new_time_slot": "15:00",
+        "user_confirmed": False,
+    }
+    client = FakeGroqClient([
+        FakeCompletionResponse(tool_calls=[FakeToolCall("call_r_sum", "reschedule_appointment", json.dumps(unconf_args))]),
+    ])
+    agent = Agent(client=client)
+    res = agent.handle_message("sess-r-code-sum", f"Reschedule {ref}, email customer@example.com, to {d2} at 3:00 PM")
+
+    assert "Reply yes to confirm or no to cancel." in res["reply"]
+    assert ref in res["reply"]
+    assert "phone" not in res["reply"].lower()
+    assert "email" not in res["reply"].lower()
+
+
+# ==============================================================================
+# 14. Deterministic Booking State Machine (app/booking_flow.py) Tests
+# ==============================================================================
+def test_deterministic_booking_full_flow_without_llm(temp_db):
+    """Full 6-field booking completes deterministically even if LLM always raises, and second 'yes' does nothing."""
+    from app.tools import get_now_pkt
+
+    class FailingClient:
+        def __init__(self):
+            self.calls = 0
+
+            class _Completions:
+                def __init__(self, outer):
+                    self.outer = outer
+
+                def create(self, **kwargs):
+                    self.outer.calls += 1
+                    raise RuntimeError("LLM should not be called during deterministic booking")
+
+            class _Chat:
+                def __init__(self, outer):
+                    self.completions = _Completions(outer)
+
+            self.chat = _Chat(self)
+
+    future_date = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    client = FailingClient()
+    agent = Agent(client=client)
+    sid = "sess-det-book-full"
+
+    r1 = agent.handle_message(sid, "I want to book an appointment")
+    assert r1["escalated"] is False
+    assert "name" in r1["reply"].lower()
+
+    r2 = agent.handle_message(sid, "Abdullah")
+    assert "service" in r2["reply"].lower()
+
+    r3 = agent.handle_message(sid, "Agentic Workflows")
+    assert "date" in r3["reply"].lower()
+
+    r4 = agent.handle_message(sid, future_date)
+    assert "time" in r4["reply"].lower()
+
+    r5 = agent.handle_message(sid, "8 PM")
+    assert "phone" in r5["reply"].lower()
+
+    r6 = agent.handle_message(sid, "0300 123 4567")
+    assert "email" in r6["reply"].lower()
+
+    r7 = agent.handle_message(sid, "abdullah at gmail dot com")
+    assert "Please confirm (yes/no)." in r7["reply"]
+    assert "Abdullah" in r7["reply"]
+    assert "Agentic Workflows" in r7["reply"]
+    assert "8:00 PM PKT" in r7["reply"]
+    assert "+923001234567" in r7["reply"]
+    assert "abdullah@gmail.com" in r7["reply"]
+
+    r8 = agent.handle_message(sid, "yes")
+    assert r8["escalated"] is False
+    assert r8["booking"] is not None
+    ref = r8["booking"]["reference_code"]
+    assert ref in r8["reply"]
+    assert client.calls == 0
+
+    # State is cleared after booking, so a second 'yes' does not book again
+    r9 = agent.handle_message(sid, "yes")
+    assert r9["booking"] is None
+    assert client.calls == 0
+
+    with get_db(db_path=temp_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM appointments WHERE status='booked'").fetchone()[0]
+        assert count == 1
+        # Verify call_logs masked PII
+        logs = conn.execute("SELECT transcript FROM call_logs WHERE session_id=?", (sid,)).fetchall()
+        combined_logs = "\n".join(row["transcript"] for row in logs)
+        assert "03001234567" not in combined_logs
+        assert "abdullah@gmail.com" not in combined_logs
+
+
+def test_deterministic_booking_validation_errors_and_slot_taken_recovery(temp_db):
+    """Invalid inputs re-ask only that field; booked slots offer available alternatives while keeping other fields."""
+    from app.tools import book_appointment, get_now_pkt
+
+    future_date = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    book_appointment("Existing User", "03009998877", "existing@example.com", "RAG Systems", future_date, "16:00", db_path=temp_db)
+
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-det-val"
+
+    agent.handle_message(sid, "booking karni hai")
+    # Invalid name (digits / booking words)
+    r_bad_name = agent.handle_message(sid, "Ali 123")
+    assert "name" in r_bad_name["reply"].lower()
+    r_bad_name2 = agent.handle_message(sid, "book appointment")
+    assert "name" in r_bad_name2["reply"].lower()
+
+    r_ok_name = agent.handle_message(sid, "Sara Khan")
+    assert "service" in r_ok_name["reply"].lower()
+
+    # Unknown service
+    r_bad_svc = agent.handle_message(sid, "Blockchain Magic")
+    assert "unknown service" in r_bad_svc["reply"].lower()
+
+    r_ok_svc = agent.handle_message(sid, "RAG")
+    assert "date" in r_ok_svc["reply"].lower()
+
+    # Past date rejected
+    r_past = agent.handle_message(sid, "2020-01-01")
+    assert "past date" in r_past["reply"].lower()
+
+    r_ok_date = agent.handle_message(sid, future_date)
+    assert "time" in r_ok_date["reply"].lower()
+
+    # Out-of-hours and non-hour rejected
+    r_ooh = agent.handle_message(sid, "10:00 AM")
+    assert "business hours" in r_ooh["reply"].lower()
+    r_half = agent.handle_message(sid, "1:30 PM")
+    assert "whole-hour" in r_half["reply"].lower()
+
+    # Booked slot (4:00 PM) rejected with available alternatives
+    r_taken = agent.handle_message(sid, "4")
+    assert "not available" in r_taken["reply"].lower()
+    assert "5:00 PM" in r_taken["reply"]
+
+    # Choose open slot 5:00 PM
+    r_ok_time = agent.handle_message(sid, "5")
+    assert "phone" in r_ok_time["reply"].lower()
+
+    # Bad phone
+    r_bad_phone = agent.handle_message(sid, "123")
+    assert "valid phone number" in r_bad_phone["reply"].lower()
+
+    r_ok_phone = agent.handle_message(sid, "0300-1234567")
+    assert "email" in r_ok_phone["reply"].lower()
+
+    # Typo domain email rejected
+    r_typo = agent.handle_message(sid, "sara@gmial.com")
+    assert "typo" in r_typo["reply"].lower()
+
+    r_ok_email = agent.handle_message(sid, "sara@example.com")
+    assert "Please confirm (yes/no)." in r_ok_email["reply"]
+    assert "Sara Khan" in r_ok_email["reply"]
+    assert "RAG Systems" in r_ok_email["reply"]
+
+
+def test_deterministic_booking_change_field_refusal_escape_and_interruption(temp_db):
+    """Test changing time after summary, 'no' refusal, escape word reset, and mid-flow interruption question."""
+    from app.tools import get_now_pkt
+
+    future_date = (get_now_pkt() + timedelta(days=5)).strftime("%Y-%m-%d")
+
+    # 1) Change field after summary & confirm with 'haan'
+    agent1 = Agent(client=FakeGroqClient([]))
+    sid1 = "sess-det-change"
+    agent1.handle_message(sid1, "I'd like to book an appointment for Custom AI Solutions.")
+    agent1.handle_message(sid1, "Bilal Ahmed")
+    agent1.handle_message(sid1, future_date)
+    agent1.handle_message(sid1, "11:00 AM")
+    agent1.handle_message(sid1, "03001234567")
+    r_sum = agent1.handle_message(sid1, "bilal@example.com")
+    assert "11:00 AM PKT" in r_sum["reply"]
+
+    r_chg = agent1.handle_message(sid1, "change the time to 5 PM")
+    assert "5:00 PM PKT" in r_chg["reply"]
+    assert "Please confirm (yes/no)." in r_chg["reply"]
+
+    r_conf = agent1.handle_message(sid1, "haan")
+    assert r_conf["booking"] is not None
+    assert r_conf["booking"]["time_slot"] == "17:00"
+
+    # 2) Refusal with 'no' clears state
+    agent2 = Agent(client=FakeGroqClient([]))
+    sid2 = "sess-det-no"
+    agent2.handle_message(sid2, "RAG")
+    agent2.handle_message(sid2, "Hina")
+    agent2.handle_message(sid2, future_date)
+    agent2.handle_message(sid2, "2 PM")
+    agent2.handle_message(sid2, "03001234567")
+    agent2.handle_message(sid2, "hina@example.com")
+    r_no = agent2.handle_message(sid2, "no")
+    assert "canceled" in r_no["reply"].lower()
+    assert agent2.booking_flow.get_state_snapshot(sid2).active is False
+
+    # 3) Escape word resets state
+    agent3 = Agent(client=FakeGroqClient([]))
+    sid3 = "sess-det-esc"
+    agent3.handle_message(sid3, "I want to book")
+    r_esc = agent3.handle_message(sid3, "chhor do")
+    assert "canceled" in r_esc["reply"].lower()
+    assert agent3.booking_flow.get_state_snapshot(sid3).active is False
+
+    # 4) Interruption question mid-flow calls LLM then re-asks open field
+    client4 = FakeGroqClient([FakeCompletionResponse(content="We are open 11:00 AM to 9:00 PM PKT.")])
+    agent4 = Agent(client=client4)
+    sid4 = "sess-det-int"
+    agent4.handle_message(sid4, "I want to book")
+    agent4.handle_message(sid4, "Omar")
+    agent4.handle_message(sid4, "Workflow Automation")
+    r_int = agent4.handle_message(sid4, "What are your hours?")
+    assert "11:00 AM to 9:00 PM PKT" in r_int["reply"]
+    assert "date" in r_int["reply"].lower()
+    assert agent4.booking_flow.get_state_snapshot(sid4).name == "Omar"
+    assert agent4.booking_flow.get_state_snapshot(sid4).service == "Workflow Automation"
+
+
+def test_tool_use_failed_every_turn_replay_booking_no_outage_no_escalation(temp_db, monkeypatch):
+    """Replay full booking with mock LLM raising tool_use_failed on every call; 0 escalations, 1 RAG Systems booking."""
+    from app.tools import get_now_pkt
+
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    future_date = (get_now_pkt() + timedelta(days=5)).strftime("%Y-%m-%d")
+    tuf_err = _MockGroqHttpError(
+        "Failed to call a function",
+        status_code=400,
+        body={"error": {"code": "tool_use_failed"}},
+    )
+    client = FakeGroqClient([tuf_err] * 50)
+    gemini_client = FakeGeminiClient([tuf_err] * 10)
+    agent = Agent(client=client, gemini_client=gemini_client)
+    sid = "sess-tuf-replay-all"
+
+    turns = [
+        ("I want to book an appointment", "name"),
+        ("Tariq Mehmood", "service"),
+        ("RAG Systems", "date"),
+        (future_date, "time"),
+        ("8:00 PM", "phone"),
+        ("03001234567", "email"),
+        ("customer@example.com", "Please confirm (yes/no)."),
+        ("yes", "APT-"),
+    ]
+    seen_service_given = False
+    for msg, expected_substr in turns:
+        res = agent.handle_message(sid, msg)
+        assert "i'm having trouble right now" not in res["reply"].lower()
+        assert res["escalated"] is False
+        if seen_service_given and expected_substr not in ("Please confirm (yes/no).", "APT-"):
+            assert "which service would you like" not in res["reply"].lower()
+        if msg == "RAG Systems":
+            seen_service_given = True
+        assert expected_substr in res["reply"] or expected_substr in res["reply"].lower()
+
+    with get_db(db_path=temp_db) as conn:
+        rows = conn.execute("SELECT * FROM appointments WHERE status = 'booked'").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["service_type"] == "RAG Systems"
+        logs = conn.execute("SELECT transcript, escalated FROM call_logs WHERE session_id = ?", (sid,)).fetchall()
+        assert all(r["escalated"] == 0 for r in logs)
+        combined = "\n".join(r["transcript"] for r in logs)
+        assert "03001234567" not in combined
+        assert "customer@example.com" not in combined
+
+
+def test_tool_use_failed_partial_turns_and_slot_taken_between_summary_and_yes(temp_db, monkeypatch):
+    """tool_use_failed on interruption turn keeps state and re-asks open field; slot taken before 'yes' re-asks time."""
+    from app.tools import book_appointment, get_now_pkt
+
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    future_date = (get_now_pkt() + timedelta(days=6)).strftime("%Y-%m-%d")
+    tuf_err = _MockGroqHttpError(
+        "Failed to call a function",
+        status_code=400,
+        body={"error": {"code": "tool_use_failed"}},
+    )
+    client = FakeGroqClient([tuf_err] * 12)
+    gemini_client = FakeGeminiClient([tuf_err] * 6)
+    agent = Agent(client=client, gemini_client=gemini_client)
+    sid = "sess-tuf-partial"
+
+    agent.handle_message(sid, "I want to book an appointment")
+    agent.handle_message(sid, "Nadia Khan")
+    agent.handle_message(sid, "RAG Systems")
+    # Interruption where LLM fails with tool_use_failed -> never escalates, re-asks open date field
+    r_int = agent.handle_message(sid, "What are your hours?")
+    assert r_int["escalated"] is False
+    assert "i'm having trouble right now" not in r_int["reply"].lower()
+    assert "date" in r_int["reply"].lower()
+
+    agent.handle_message(sid, future_date)
+    agent.handle_message(sid, "8:00 PM")
+    agent.handle_message(sid, "03001234567")
+    r_sum = agent.handle_message(sid, "customer@example.com")
+    assert "Please confirm (yes/no)." in r_sum["reply"]
+
+    # Another user books the 20:00 slot before this user says "yes"
+    book_appointment("Other User", "03009998877", "other@example.com", "RAG Systems", future_date, "20:00", db_path=temp_db)
+
+    r_race = agent.handle_message(sid, "yes")
+    assert r_race["escalated"] is False
+    assert r_race["booking"] is None
+    assert "already booked" in r_race["reply"].lower()
+    assert "which time slot would you like" in r_race["reply"].lower()
+
+    # Pick another slot and confirm
+    r_new_time = agent.handle_message(sid, "7:00 PM")
+    assert "7:00 PM PKT" in r_new_time["reply"]
+    r_done = agent.handle_message(sid, "yes")
+    assert r_done["booking"] is not None
+    assert r_done["booking"]["time_slot"] == "19:00"
+
+
+def test_config_error_model_not_found_sets_degraded_on_health_and_no_pii_in_logs(temp_db, monkeypatch, caplog):
+    """model_not_found is classified as outage/config error, sets agent.degraded=True on /health, and logs no PII."""
+    import logging
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    cfg_err = _MockGroqHttpError(
+        "The model `bad-model-name` does not exist",
+        status_code=404,
+        body={"error": {"code": "model_not_found"}},
+    )
+    client = FakeGroqClient([cfg_err] * 6)
+    gemini_client = FakeGeminiClient([cfg_err] * 3)
+    agent = Agent(client=client, gemini_client=gemini_client)
+    app.state.agent = agent
+
+    with caplog.at_level(logging.ERROR):
+        res = agent.handle_message("sess-cfg-err", "What are your hours? Call me 03001234567 or customer@example.com")
+
+    assert res["escalated"] is True
+    assert res["reply"] == "I'm having trouble right now, our team will contact you"
+    assert agent.degraded is True
+    assert any("category=outage" in rec.message and "error_code=model_not_found" in rec.message for rec in caplog.records)
+
+    log_blob = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "03001234567" not in log_blob
+    assert "customer@example.com" not in log_blob
+
+    tc = TestClient(app)
+    health_resp = tc.get("/health")
+    assert health_resp.status_code == 200
+    hdata = health_resp.json()
+    assert hdata["degraded"] is True
+    assert "03001234567" not in health_resp.text
+    assert "customer@example.com" not in health_resp.text
+
+
+# ==============================================================================
+# 15. Strict Phone Validation (app/validation.py) Tests
+# ==============================================================================
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("03001234567", "+923001234567"),
+        ("0300-123-4567", "+923001234567"),
+        ("+92 300 1234567", "+923001234567"),
+        ("923001234567", "+923001234567"),
+        ("00923001234567", "+923001234567"),
+        ("+14155552671", "+14155552671"),
+        ("0313344858", None),
+        ("030012345678", None),
+        ("0300abcdefg", None),
+        ("12345", None),
+        ("+0123456789", None),
+        ("14155552671", None),
+        ("", None),
+    ],
+)
+def test_strict_normalize_phone_cases(raw, expected):
+    """Verify app.validation.normalize_phone accepts valid Pakistani/E.164 numbers and rejects malformed ones."""
+    from app.validation import normalize_phone
+
+    assert normalize_phone(raw) == expected
+
+
+def test_booking_flow_rejects_10_digit_phone_helps_after_3_attempts_and_does_not_lockout(temp_db, caplog):
+    """0313344858 is rejected on phone step, keeps state, doesn't log raw input or increment lockout, and offers help after 3 failures."""
+    import logging
+    from app.security import verification_lockout
+    from app.tools import get_now_pkt
+
+    future_date = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-strict-phone-flow"
+
+    agent.handle_message(sid, "I want to book an appointment")
+    agent.handle_message(sid, "Bilal Tariq")
+    agent.handle_message(sid, "RAG Systems")
+    agent.handle_message(sid, future_date)
+    agent.handle_message(sid, "4:00 PM")
+
+    expected_err = (
+        "Please provide a valid phone number (for example, an 11-digit Pakistani number "
+        "like 03001234567 or +923001234567). For an international number, start with + "
+        "and the country code."
+    )
+
+    with caplog.at_level(logging.INFO):
+        r_bad1 = agent.handle_message(sid, "0313344858")
+        assert expected_err in r_bad1["reply"]
+        assert "email" not in r_bad1["reply"].lower()
+        assert r_bad1["escalated"] is False
+
+        snap = agent.booking_flow.get_state_snapshot(sid)
+        assert snap.expected_field == "phone"
+        assert snap.phone is None
+        assert snap.name == "Bilal Tariq"
+        assert snap.service == "RAG Systems"
+
+        r_bad2 = agent.handle_message(sid, "12345")
+        assert expected_err in r_bad2["reply"]
+        assert "connect you with a person" not in r_bad2["reply"].lower()
+
+        r_bad3 = agent.handle_message(sid, "0300abcdefg")
+        assert expected_err in r_bad3["reply"]
+        assert "If you are having trouble, you can ask me to connect you with a person." in r_bad3["reply"]
+
+    # Invalid phone attempts never logged raw and never increment verification lockout
+    assert "0313344858" not in caplog.text
+    is_locked, _ = verification_lockout.is_locked(sid, "127.0.0.1")
+    assert is_locked is False
+
+    # Valid phone advances to email and stores +923001234567
+    r_ok = agent.handle_message(sid, "03001234567")
+    assert "email" in r_ok["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).phone == "+923001234567"
+
+    r_sum = agent.handle_message(sid, "customer@example.com")
+    assert "+923001234567" in r_sum["reply"]
+    assert "Please confirm (yes/no)." in r_sum["reply"]
+
+
+def test_mock_llm_invalid_phone_rejected_at_tool_layer_no_db_row(temp_db):
+    """If LLM calls book_appointment with an invalid phone, tool layer rejects it and writes nothing to DB."""
+    from app.tools import get_now_pkt
+
+    future_date = (get_now_pkt() + timedelta(days=5)).strftime("%Y-%m-%d")
+    bad_args = {
+        "customer_name": "Zain Ali",
+        "customer_phone": "0313344858",
+        "customer_email": "customer@example.com",
+        "service_type": "RAG Systems",
+        "date": future_date,
+        "time_slot": "15:00",
+        "user_confirmed": True,
+    }
+    client = FakeGroqClient([
+        FakeCompletionResponse(tool_calls=[FakeToolCall("call_bad_ph", "book_appointment", json.dumps(bad_args))]),
+        FakeCompletionResponse(content="Please provide a valid 11-digit Pakistani or international phone number."),
+    ])
+    agent = Agent(client=client)
+    res = agent.handle_message("sess-llm-bad-ph", "Yes, confirm my details 0313344858 customer@example.com")
+    assert res["booking"] is None
+
+    with get_db(db_path=temp_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0]
+        assert count == 0
+
+
+def test_legacy_and_normalized_phone_verification_cross_format_and_masking(temp_db):
+    """Legacy 03001234567 row can be rescheduled/cancelled with +923001234567 and vice versa; mask_phone handles +92 and E.164."""
+    from app.tools import book_appointment, cancel_appointment, get_now_pkt, mask_phone, reschedule_appointment
+
+    d1 = (get_now_pkt() + timedelta(days=5)).strftime("%Y-%m-%d")
+    d2 = (get_now_pkt() + timedelta(days=6)).strftime("%Y-%m-%d")
+
+    # 1) Legacy row stored as 03001234567
+    with get_db(db_path=temp_db, write=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO appointments (
+                reference_code, customer_name, customer_phone, customer_email,
+                service_type, date, time_slot, status, created_at
+            ) VALUES ('APT-LEG01', 'Legacy User', '03001234567', 'customer@example.com', 'RAG Systems', ?, '11:00', 'booked', '2026-12-21T00:00:00Z')
+            """,
+            (d1,),
+        )
+
+    r_resched = reschedule_appointment("APT-LEG01", "+923001234567", d2, "14:00", db_path=temp_db)
+    assert r_resched["success"] is True
+    new_ref = r_resched["data"]["new_reference_code"]
+
+    r_cancel = cancel_appointment(new_ref, "923001234567", db_path=temp_db)
+    assert r_cancel["success"] is True
+
+    # 2) New booking stored as +923001234567 verified with 03001234567
+    b2 = book_appointment("Modern User", "03001234567", "customer@example.com", "RAG Systems", d1, "12:00", db_path=temp_db)
+    assert b2["success"] is True
+    ref2 = b2["data"]["reference_code"]
+    with get_db(db_path=temp_db) as conn:
+        stored = conn.execute("SELECT customer_phone FROM appointments WHERE reference_code=?", (ref2,)).fetchone()[0]
+        assert stored == "+923001234567"
+    assert cancel_appointment(ref2, "03001234567", db_path=temp_db)["success"] is True
+
+    # 3) Masking checks
+    assert mask_phone("+923001234567") == "0300-XXXXXXX"
+    assert "4155552671" not in mask_phone("+14155552671")
+    assert "+923001234567" not in mask_pii_in_text("Phone: +923001234567")
+    assert "+14155552671" not in mask_pii_in_text("Phone: +14155552671")
+
+
+# ==============================================================================
+# 16. Slot-Pick -> Quick-Reply State-Reset & Multi-Order Booking Flow Tests
+# ==============================================================================
+def test_check_slots_pick_then_quick_reply_preserves_state_and_completes(temp_db):
+    """
+    Repro regression test:
+    1. "I'd like the 6:00 PM slot on <date>" -> stores date+time, asks for name.
+    2. "Test User" -> stores name, asks for service.
+    3. "I'd like to book an appointment for RAG Systems." -> merges service, does NOT reset name/date/time, asks for phone.
+    4. "03001234567" -> asks for email.
+    5. "customer@example.com" -> shows summary.
+    6. "yes" -> books once with Test User, RAG Systems, <date>, 18:00.
+    LLM mock must NOT be called.
+    """
+    from app.tools import get_now_pkt
+
+    target_date = (get_now_pkt() + timedelta(days=1)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([])  # Any LLM call would fail with IndexError
+    agent = Agent(client=client)
+    sid = "sess-repro-slot-pick"
+
+    r1 = agent.handle_message(sid, f"I'd like the 6:00 PM slot on {target_date}")
+    assert r1["escalated"] is False
+    assert "name" in r1["reply"].lower()
+    assert len(client.recorded_calls) == 0
+
+    r2 = agent.handle_message(sid, "Test User")
+    assert "service" in r2["reply"].lower()
+
+    r3 = agent.handle_message(sid, "I'd like to book an appointment for RAG Systems.")
+    assert "valid date" not in r3["reply"].lower()
+    assert "name" not in r3["reply"].lower()
+    assert "phone" in r3["reply"].lower()
+
+    r4 = agent.handle_message(sid, "03001234567")
+    assert "email" in r4["reply"].lower()
+
+    r5 = agent.handle_message(sid, "customer@example.com")
+    assert "Please confirm (yes/no)." in r5["reply"]
+    assert "Test User" in r5["reply"]
+    assert "RAG Systems" in r5["reply"]
+    assert target_date in r5["reply"]
+    assert "6:00 PM PKT" in r5["reply"]
+
+    r6 = agent.handle_message(sid, "yes")
+    assert r6["booking"] is not None
+    assert r6["booking"]["customer_name"] == "Test User"
+    assert r6["booking"]["service_type"] == "RAG Systems"
+    assert r6["booking"]["date"] == target_date
+    assert r6["booking"]["time_slot"] == "18:00"
+    assert len(client.recorded_calls) == 0
+
+
+@pytest.mark.parametrize("step", ["name", "date", "time", "phone", "email"])
+def test_service_quick_reply_mid_flow_updates_only_service_and_keeps_state(temp_db, step):
+    """Sending 'I'd like to book an appointment for <Service>.' at any step keeps stored fields and updates service."""
+    from app.tools import get_now_pkt
+
+    target_date = (get_now_pkt() + timedelta(days=2)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+    sid = f"sess-qr-step-{step}"
+
+    if step == "name":
+        agent.handle_message(sid, f"I'd like the 6:00 PM slot on {target_date}")
+        r = agent.handle_message(sid, "I'd like to book an appointment for Custom AI Solutions.")
+        snap = agent.booking_flow.get_state_snapshot(sid)
+        assert snap.service == "Custom AI Solutions"
+        assert snap.date == target_date
+        assert snap.time == "18:00"
+        assert "name" in r["reply"].lower()
+    elif step == "date":
+        agent.handle_message(sid, "I want to book")
+        agent.handle_message(sid, "Test User")
+        agent.handle_message(sid, "RAG Systems")
+        r = agent.handle_message(sid, "I'd like to book an appointment for Custom AI Solutions.")
+        snap = agent.booking_flow.get_state_snapshot(sid)
+        assert snap.name == "Test User"
+        assert snap.service == "Custom AI Solutions"
+        assert "date" in r["reply"].lower()
+    elif step == "time":
+        agent.handle_message(sid, "I want to book")
+        agent.handle_message(sid, "Test User")
+        agent.handle_message(sid, "RAG Systems")
+        agent.handle_message(sid, target_date)
+        r = agent.handle_message(sid, "I'd like to book an appointment for Custom AI Solutions.")
+        snap = agent.booking_flow.get_state_snapshot(sid)
+        assert snap.name == "Test User"
+        assert snap.date == target_date
+        assert snap.service == "Custom AI Solutions"
+        assert "time" in r["reply"].lower()
+    elif step == "phone":
+        agent.handle_message(sid, "I want to book")
+        agent.handle_message(sid, "Test User")
+        agent.handle_message(sid, "RAG Systems")
+        agent.handle_message(sid, target_date)
+        agent.handle_message(sid, "6:00 PM")
+        r = agent.handle_message(sid, "I'd like to book an appointment for Custom AI Solutions.")
+        snap = agent.booking_flow.get_state_snapshot(sid)
+        assert snap.name == "Test User"
+        assert snap.date == target_date
+        assert snap.time == "18:00"
+        assert snap.service == "Custom AI Solutions"
+        assert "phone" in r["reply"].lower()
+    elif step == "email":
+        agent.handle_message(sid, "I want to book")
+        agent.handle_message(sid, "Test User")
+        agent.handle_message(sid, "RAG Systems")
+        agent.handle_message(sid, target_date)
+        agent.handle_message(sid, "6:00 PM")
+        agent.handle_message(sid, "03001234567")
+        r = agent.handle_message(sid, "I'd like to book an appointment for Custom AI Solutions.")
+        snap = agent.booking_flow.get_state_snapshot(sid)
+        assert snap.name == "Test User"
+        assert snap.date == target_date
+        assert snap.time == "18:00"
+        assert snap.phone == "+923001234567"
+        assert snap.service == "Custom AI Solutions"
+        assert "email" in r["reply"].lower()
+
+    assert len(client.recorded_calls) == 0
+
+
+@pytest.mark.parametrize(
+    "order_name,build_messages",
+    [
+        (
+            "service_first",
+            lambda d: [
+                "I'd like to book an appointment for RAG Systems.",
+                "Test User",
+                d,
+                "6:00 PM",
+                "03001234567",
+                "customer@example.com",
+            ],
+        ),
+        (
+            "slot_first",
+            lambda d: [
+                f"I'd like the 6:00 PM slot on {d}",
+                "Test User",
+                "RAG Systems",
+                "03001234567",
+                "customer@example.com",
+            ],
+        ),
+        (
+            "phone_early",
+            lambda d: [
+                "I want to book",
+                "Test User",
+                "RAG Systems and my phone is 03001234567",
+                d,
+                "6:00 PM",
+                "customer@example.com",
+            ],
+        ),
+        (
+            "email_early",
+            lambda d: [
+                "I want to book",
+                "Test User",
+                "RAG Systems, email customer@example.com",
+                d,
+                "6:00 PM",
+                "03001234567",
+            ],
+        ),
+        (
+            "multi_field",
+            lambda d: [
+                f"I want to book RAG Systems on {d} at 6:00 PM",
+                "Test User",
+                "03001234567 and customer@example.com",
+            ],
+        ),
+    ],
+)
+def test_booking_flow_various_field_orders_end_with_identical_summary(temp_db, order_name, build_messages):
+    """Regardless of field arrival order, booking_flow never re-asks stored fields and produces identical summary."""
+    from app.tools import get_now_pkt
+
+    target_date = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+    sid = f"sess-order-{order_name}"
+
+    last_res = None
+    for msg in build_messages(target_date):
+        last_res = agent.handle_message(sid, msg)
+        assert last_res["escalated"] is False
+
+    assert last_res is not None
+    assert "Name: Test User" in last_res["reply"]
+    assert "Service: RAG Systems" in last_res["reply"]
+    assert target_date in last_res["reply"]
+    assert "Time: 6:00 PM PKT" in last_res["reply"]
+    assert "Phone: +923001234567" in last_res["reply"]
+    assert "Email: customer@example.com" in last_res["reply"]
+    assert "Please confirm (yes/no)." in last_res["reply"]
+    assert len(client.recorded_calls) == 0
+
+
+def test_booking_reset_phrases_name_guard_and_fresh_flow_after_completion(temp_db):
+    """'start over'/'cancel this' reset state; name guard blocks non-names; post-booking starts fresh."""
+    from app.tools import get_now_pkt
+
+    target_date = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+
+    # 1) "start over" resets
+    sid1 = "sess-reset-startover"
+    agent.handle_message(sid1, f"I'd like the 6:00 PM slot on {target_date}")
+    r_so = agent.handle_message(sid1, "start over")
+    assert "canceled" in r_so["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid1).active is False
+
+    # 2) "cancel this" resets
+    sid2 = "sess-reset-cancelthis"
+    agent.handle_message(sid2, "I want to book")
+    r_ct = agent.handle_message(sid2, "cancel this")
+    assert "canceled" in r_ct["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid2).active is False
+
+    # 3) Name guard rejects service names, booking words, >4 words, digits, @
+    sid3 = "sess-name-guard"
+    agent.handle_message(sid3, "I want to book")
+    for bad_name in (
+        "Custom AI Solutions",
+        "I want to book an appointment",
+        "One Two Three Four Five",
+        "Ali 99",
+        "ali@example.com",
+    ):
+        agent.handle_message(sid3, bad_name)
+        assert agent.booking_flow.get_state_snapshot(sid3).name is None
+
+    # 4) Fresh flow after completed booking
+    sid4 = "sess-fresh-after-book"
+    for msg in (
+        f"I'd like the 6:00 PM slot on {target_date}",
+        "Test User",
+        "RAG Systems",
+        "03001234567",
+        "customer@example.com",
+        "yes",
+    ):
+        agent.handle_message(sid4, msg)
+
+    r_new = agent.handle_message(sid4, "I'd like to book an appointment for Workflow Automation.")
+    snap4 = agent.booking_flow.get_state_snapshot(sid4)
+    assert snap4.active is True
+    assert snap4.service == "Workflow Automation"
+    assert snap4.name is None
+    assert snap4.date is None
+    assert "name" in r_new["reply"].lower()
+    assert len(client.recorded_calls) == 0
+
+
+def test_frontend_app_js_reuses_same_session_id_across_all_chat_paths():
+    """Verify static/app.js stores session_id from response and reuses it across /chat, pills, and slot chips."""
+    from pathlib import Path
+
+    js_text = Path("static/app.js").read_text(encoding="utf-8")
+    assert 'const SESSION_KEY = "appointment_agent_session_id"' in js_text
+    assert "let sessionId = sessionStorage.getItem(SESSION_KEY)" in js_text
+    assert "if (sessionId) payload.session_id = sessionId" in js_text
+    assert "sessionStorage.setItem(SESSION_KEY, sessionId)" in js_text
+    # Service pills and slot chips both route through sendMessage(...)
+    assert "await sendMessage(`I'd like to book an appointment for ${serviceName}.`)" in js_text
+    assert "sendMessage(msg);" in js_text

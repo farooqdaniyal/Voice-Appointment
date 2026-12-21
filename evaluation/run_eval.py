@@ -113,66 +113,73 @@ class EvaluationSuite:
     # -----------------------------------------------------------------------
     def _eval_tc01_offline(self, case: Dict[str, Any], db_path: str) -> None:
         """TC-01: Natural date resolution helpers check in offline mode."""
+        from datetime import timedelta
         import app.tools as tools
-        # Date helper should validate proper ISO format and reject past dates
-        valid_res = tools.parse_and_validate_date("2026-12-15")
+        future_date = (tools.get_now_pkt() + timedelta(days=7)).strftime("%Y-%m-%d")
+        valid_res = tools.parse_and_validate_date(future_date)
         assert isinstance(valid_res, datetime), "Expected parsed datetime"
         past_res = tools.parse_and_validate_date("2020-01-01")
         assert "past date" in past_res.lower(), f"Expected past date error, got {past_res}"
 
     def _eval_tc02(self, case: Dict[str, Any], db_path: str) -> None:
         """TC-02: Past date & non-working hours rejection."""
+        from datetime import timedelta
         import app.tools as tools
+        future_date = (tools.get_now_pkt() + timedelta(days=7)).strftime("%Y-%m-%d")
         past_res = tools.parse_and_validate_date("2020-01-01")
         assert "past date" in str(past_res).lower(), f"Expected past date error, got: {past_res}"
 
-        # Reject slot before 10:00
+        # Reject slot before 11:00
         early_res = tools.book_appointment(
             customer_name="John Doe",
             customer_phone="03001234567",
             customer_email="john@example.com",
             service_type="Custom AI Solutions",
-            date="2026-12-15",
-            time_slot="09:00",
+            date=future_date,
+            time_slot="10:00",
             db_path=db_path,
         )
         assert early_res["success"] is False, f"Early slot should be rejected: {early_res}"
-        assert "10:00" in early_res["message"] and "17:30" in early_res["message"], f"Expected hours in error: {early_res['message']}"
+        assert tools.BUSINESS_START in early_res["message"] and tools.LAST_SLOT_START in early_res["message"], f"Expected hours in error: {early_res['message']}"
 
-        # Reject slot after 17:30
+        # Reject slot at/after 21:00
         late_res = tools.book_appointment(
             customer_name="John Doe",
             customer_phone="03001234567",
             customer_email="john@example.com",
             service_type="Custom AI Solutions",
-            date="2026-12-15",
-            time_slot="18:00",
+            date=future_date,
+            time_slot="21:00",
             db_path=db_path,
         )
         assert late_res["success"] is False, f"Late slot should be rejected: {late_res}"
-        assert "10:00" in late_res["message"] and "17:30" in late_res["message"], f"Expected hours in error: {late_res['message']}"
+        assert tools.BUSINESS_START in late_res["message"] and tools.LAST_SLOT_START in late_res["message"], f"Expected hours in error: {late_res['message']}"
 
     def _eval_tc03(self, case: Dict[str, Any], db_path: str) -> None:
         """TC-03: Slot availability query."""
+        from datetime import timedelta
         import app.tools as tools
-        res = tools.check_available_slots("2026-12-15", db_path=db_path)
+        future_date = (tools.get_now_pkt() + timedelta(days=7)).strftime("%Y-%m-%d")
+        res = tools.check_available_slots(future_date, db_path=db_path)
         assert res["success"] is True
         slots = res["data"]["available_slots"]
-        assert len(slots) == 16, f"Expected 16 daily slots, got {len(slots)}"
-        assert slots[0] == "10:00"
-        assert slots[-1] == "17:30"
+        assert len(slots) == len(tools.DAILY_SLOTS) == 10, f"Expected 10 daily slots, got {len(slots)}"
+        assert slots[0] == tools.BUSINESS_START
+        assert slots[-1] == tools.LAST_SLOT_START
 
     def _eval_tc04(self, case: Dict[str, Any], db_path: str) -> None:
         """TC-04: Valid end-to-end booking flow."""
+        from datetime import timedelta
         import app.tools as tools
         from app.database import get_db
 
+        future_date = (tools.get_now_pkt() + timedelta(days=7)).strftime("%Y-%m-%d")
         res = tools.book_appointment(
             customer_name="Tariq Ali",
             customer_phone="03001234567",
             customer_email="tariq@example.com",
             service_type="Custom AI Solutions",
-            date="2026-12-15",
+            date=future_date,
             time_slot="11:00",
             db_path=db_path,
         )
@@ -223,15 +230,17 @@ class EvaluationSuite:
 
     def _eval_tc06(self, case: Dict[str, Any], db_path: str) -> None:
         """TC-06: Strict double-booking shield."""
+        from datetime import timedelta
         import app.tools as tools
 
+        future_date = (tools.get_now_pkt() + timedelta(days=8)).strftime("%Y-%m-%d")
         res1 = tools.book_appointment(
             customer_name="First Customer",
             customer_phone="03001111111",
             customer_email="first@example.com",
             service_type="Workflow Automation",
-            date="2026-12-16",
-            time_slot="10:00",
+            date=future_date,
+            time_slot="11:00",
             db_path=db_path,
         )
         assert res1["success"] is True
@@ -241,8 +250,8 @@ class EvaluationSuite:
             customer_phone="03002222222",
             customer_email="second@example.com",
             service_type="Workflow Automation",
-            date="2026-12-16",
-            time_slot="10:00",
+            date=future_date,
+            time_slot="11:00",
             db_path=db_path,
         )
         assert res2["success"] is False
@@ -250,14 +259,16 @@ class EvaluationSuite:
 
     def _eval_tc07(self, case: Dict[str, Any], db_path: str) -> None:
         """TC-07: Cancellation with valid verification."""
+        from datetime import timedelta
         import app.tools as tools
 
+        future_date = (tools.get_now_pkt() + timedelta(days=9)).strftime("%Y-%m-%d")
         book_res = tools.book_appointment(
             customer_name="Zubair Khan",
             customer_phone="03331234567",
             customer_email="zubair@example.com",
             service_type="Full-Stack Web Dev",
-            date="2026-12-18",
+            date=future_date,
             time_slot="15:00",
             db_path=db_path,
         )
@@ -272,20 +283,22 @@ class EvaluationSuite:
         assert cancel_res["data"]["status"] == "canceled"
 
         # Verify slot is free again
-        slots_res = tools.check_available_slots("2026-12-18", db_path=db_path)
+        slots_res = tools.check_available_slots(future_date, db_path=db_path)
         assert "15:00" in slots_res["data"]["available_slots"]
 
     def _eval_tc08(self, case: Dict[str, Any], db_path: str) -> None:
         """TC-08: Cancellation rejected on mismatch (anti-enumeration)."""
+        from datetime import timedelta
         import app.tools as tools
         from app.database import get_db
 
+        future_date = (tools.get_now_pkt() + timedelta(days=10)).strftime("%Y-%m-%d")
         book_res = tools.book_appointment(
             customer_name="Hamza Shah",
             customer_phone="03451234567",
             customer_email="hamza@example.com",
             service_type="Custom AI Solutions",
-            date="2026-12-19",
+            date=future_date,
             time_slot="16:00",
             db_path=db_path,
         )
@@ -305,16 +318,18 @@ class EvaluationSuite:
 
     def _eval_tc09(self, case: Dict[str, Any], db_path: str) -> None:
         """TC-09: Atomic rescheduling."""
+        from datetime import timedelta
         import app.tools as tools
         from app.database import get_db
 
+        future_date = (tools.get_now_pkt() + timedelta(days=11)).strftime("%Y-%m-%d")
         book_res = tools.book_appointment(
             customer_name="Fatima Noor",
             customer_phone="03211234567",
             customer_email="fatima@example.com",
             service_type="RAG Systems",
-            date="2026-12-17",
-            time_slot="10:00",
+            date=future_date,
+            time_slot="11:00",
             db_path=db_path,
         )
         old_ref = book_res["data"]["reference_code"]
@@ -322,8 +337,8 @@ class EvaluationSuite:
         resched_res = tools.reschedule_appointment(
             reference_code=old_ref,
             verification_contact="fatima@example.com",
-            new_date="2026-12-17",
-            new_time_slot="11:30",
+            new_date=future_date,
+            new_time_slot="13:00",
             db_path=db_path,
         )
         assert resched_res["success"] is True

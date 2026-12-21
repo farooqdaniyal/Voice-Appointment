@@ -219,12 +219,19 @@ def require_admin(
 # Public API Routes
 # ==============================================================================
 @app.get("/health", response_model=HealthResponse)
-async def health_check():
+async def health_check(request: Request):
     """Service health inspection endpoint."""
+    agent = getattr(request.app.state, "agent", None)
+    degraded = bool(getattr(agent, "degraded", False)) if agent is not None else False
     return HealthResponse(
         status="healthy",
         database="connected",
         timestamp=get_utc_now(),
+        providers={
+            "groq": bool(os.getenv("GROQ_API_KEY", "").strip()),
+            "gemini": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        },
+        degraded=degraded,
     )
 
 
