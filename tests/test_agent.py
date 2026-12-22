@@ -2847,3 +2847,316 @@ def test_frontend_app_js_reuses_same_session_id_across_all_chat_paths():
     # Service pills and slot chips both route through sendMessage(...)
     assert "await sendMessage(`I'd like to book an appointment for ${serviceName}.`)" in js_text
     assert "sendMessage(msg);" in js_text
+
+
+# ==============================================================================
+# 17. Deterministic Reschedule/Cancel Verification & Duplicate Prompt Tests
+# ==============================================================================
+def test_repro_reschedule_wrong_email_then_right_email_verifies_immediately(temp_db):
+    """
+    Step 0 Repro:
+    1. Booking exists with +923001234567 and customer@example.com.
+    2. User starts reschedule, gives ref, then gives wrong@example.com -> must return GENERIC_MISMATCH_MSG immediately, NOT ask for date/time.
+    3. User gives wrong@example.com again -> generic mismatch.
+    4. User gives customer@example.com -> verifies immediately, asks for new date and time, NO outage, NO escalation.
+    """
+    from app.tools import GENERIC_MISMATCH_MSG, book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=2)).strftime("%Y-%m-%d")
+    d2 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    b = book_appointment("Repro User", "03001234567", "customer@example.com", "RAG Systems", d1, "14:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    client = FakeGroqClient([])  # Deterministic controller must not even need LLM
+    agent = Agent(client=client)
+    sid = "sess-repro-resched-verify"
+
+    r1 = agent.handle_message(sid, f"I want to reschedule {ref}")
+    assert r1["escalated"] is False
+    assert "phone" in r1["reply"].lower() or "email" in r1["reply"].lower()
+
+    r2 = agent.handle_message(sid, "wrong@example.com")
+    assert r2["reply"] == GENERIC_MISMATCH_MSG
+    assert r2["escalated"] is False
+    assert "date" not in r2["reply"].lower()
+    assert "rag systems" not in r2["reply"].lower()
+
+    r3 = agent.handle_message(sid, "wrong@example.com")
+    assert r3["reply"] == GENERIC_MISMATCH_MSG
+    assert r3["escalated"] is False
+
+    r4 = agent.handle_message(sid, "customer@example.com")
+    assert r4["escalated"] is False
+    assert "trouble right now" not in r4["reply"].lower()
+    assert "date" in r4["reply"].lower() and "time" in r4["reply"].lower()
+
+    r5 = agent.handle_message(sid, f"{d2} at 5:00 PM")
+    assert "please confirm" in r5["reply"].lower() or "reply yes to confirm" in r5["reply"].lower()
+
+    r6 = agent.handle_message(sid, "yes")
+    assert r6["escalated"] is False
+    assert r6["booking"] is not None
+    assert r6["booking"]["date"] == d2
+    assert r6["booking"]["time_slot"] == "17:00"
+
+
+def test_repro_mid_booking_availability_question_no_duplicate_prompt(temp_db):
+    """
+    Step 0 Repro #5:
+    When on the time step and user asks 'What time slots are available today?',
+    answer deterministically in one template with NO duplicate time question and do NOT store today as booking date.
+    """
+    from app.tools import get_now_pkt
+
+    future_date = (get_now_pkt() + timedelta(days=2)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([
+        FakeCompletionResponse(content="Available slots today are 4:00 PM and 5:00 PM. Which time would you like?")
+    ])
+    agent = Agent(client=client)
+    sid = "sess-repro-avail-dup"
+
+    agent.handle_message(sid, "I want to book an appointment")
+    agent.handle_message(sid, "Test User")
+    agent.handle_message(sid, "RAG Systems")
+    agent.handle_message(sid, future_date)
+
+    r_avail = agent.handle_message(sid, "What time slots are available today?")
+    assert r_avail["escalated"] is False
+    # Must contain at most one question mark / time prompt
+    assert r_avail["reply"].count("?") <= 1
+    assert "What time slot would you like?" not in r_avail["reply"] or "Which time would you like?" not in r_avail["reply"]
+    assert agent.booking_flow.get_state_snapshot(sid).date == future_date
+    assert len(client.recorded_calls) == 0
+
+
+def test_reschedule_cross_format_phone_clears_failures_and_masks_logs(temp_db, caplog):
+    """Wrong attempts followed by cross-format phone (03001234567 vs +923001234567) clears failures and keeps escalated=0."""
+    import logging
+    from app.tools import GENERIC_MISMATCH_MSG, book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=2)).strftime("%Y-%m-%d")
+    d2 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    b = book_appointment("Phone Cross", "+923001234567", "customer@example.com", "RAG Systems", d1, "12:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-resched-phone-cross"
+
+    with caplog.at_level(logging.INFO):
+        agent.handle_message(sid, f"I want to reschedule {ref}")
+        r_bad = agent.handle_message(sid, "wrong@example.com")
+        assert r_bad["reply"] == GENERIC_MISMATCH_MSG
+        assert "customer@example.com" not in r_bad["reply"]
+        assert "03001234567" not in r_bad["reply"]
+
+        # Malformed phone does NOT count as verification failure
+        r_mal = agent.handle_message(sid, "0313344858")
+        assert "valid phone" in r_mal["reply"].lower()
+
+        # Matching phone in 03... format succeeds and clears failures
+        r_ok = agent.handle_message(sid, "03001234567")
+        assert "verified" in r_ok["reply"].lower()
+        assert "date and time" in r_ok["reply"].lower()
+
+        agent.handle_message(sid, f"{d2} at 3:00 PM")
+        r_done = agent.handle_message(sid, "yes")
+        assert r_done["escalated"] is False
+        assert r_done["booking"] is not None
+
+    assert "03001234567" not in caplog.text
+    assert "customer@example.com" not in caplog.text
+    with get_db(db_path=temp_db) as conn:
+        logs = conn.execute("SELECT escalated, transcript FROM call_logs WHERE session_id=?", (sid,)).fetchall()
+        assert all(r["escalated"] == 0 for r in logs)
+        blob = "\n".join(r["transcript"] for r in logs)
+        assert "03001234567" not in blob
+        assert "customer@example.com" not in blob
+
+
+def test_reschedule_and_cancel_lockout_with_controllable_clock_and_malformed_phone(temp_db, monkeypatch):
+    """5 wrong values lock out even a correct 6th attempt until window expires; malformed phone doesn't count."""
+    from app.security import verification_lockout
+    from app.tools import GENERIC_MISMATCH_MSG, book_appointment, cancel_appointment, get_now_pkt, reschedule_appointment
+
+    now_box = [10000.0]
+    monkeypatch.setattr("app.security.time.time", lambda: now_box[0])
+
+    d1 = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    b = book_appointment("Lockout User", "03001234567", "customer@example.com", "RAG Systems", d1, "13:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    agent = Agent(client=FakeGroqClient([]))
+
+    # 1) Reschedule lockout: 4 wrong + 1 malformed (doesn't lock) + 1 wrong (5th -> locks)
+    sid_r = "sess-lock-resched"
+    verification_lockout.reset_session(sid_r)
+    verification_lockout.reset_ref(ref)
+    agent.handle_message(sid_r, f"I want to reschedule {ref}")
+    for _ in range(4):
+        assert agent.handle_message(sid_r, "wrong@example.com")["reply"] == GENERIC_MISMATCH_MSG
+    # Malformed phone must not trigger lockout
+    assert "valid phone" in agent.handle_message(sid_r, "0313344858")["reply"].lower()
+    # Correct value still works at 4 failures
+    sid_r_ok = "sess-lock-resched-4"
+    agent.handle_message(sid_r_ok, f"I want to reschedule {ref}")
+    for _ in range(4):
+        agent.handle_message(sid_r_ok, "wrong@example.com")
+    assert "verified" in agent.handle_message(sid_r_ok, "customer@example.com")["reply"].lower()
+
+    # 5th failure on sid_r locks out even correct email
+    assert agent.handle_message(sid_r, "wrong@example.com")["reply"] == GENERIC_MISMATCH_MSG
+    r_locked = agent.handle_message(sid_r, "customer@example.com")
+    assert "temporarily locked" in r_locked["reply"].lower()
+
+    # Advance clock past 900s window -> unlocked
+    now_box[0] += 905.0
+    r_unlocked = agent.handle_message(sid_r, "customer@example.com")
+    assert "verified" in r_unlocked["reply"].lower()
+
+    # 2) Cancel flow: wrong->wrong->right cancels; 5 wrong locks out; direct tool rejects mismatch
+    sid_c = "sess-cancel-verify"
+    verification_lockout.reset_session(sid_c)
+    verification_lockout.reset_ref(ref)
+    agent.handle_message(sid_c, f"I want to cancel {ref}")
+    assert agent.handle_message(sid_c, "wrong@example.com")["reply"] == GENERIC_MISMATCH_MSG
+    assert agent.handle_message(sid_c, "wrong@example.com")["reply"] == GENERIC_MISMATCH_MSG
+    r_c_ok = agent.handle_message(sid_c, "03001234567")
+    assert "verified" in r_c_ok["reply"].lower()
+    r_c_done = agent.handle_message(sid_c, "yes")
+    assert "canceled" in r_c_done["reply"].lower()
+
+    # Direct tool layer rejects mismatch
+    b2 = book_appointment("Tool Check", "03001234567", "customer@example.com", "RAG Systems", d1, "15:00", db_path=temp_db)
+    ref2 = b2["data"]["reference_code"]
+    assert cancel_appointment(ref2, "wrong@example.com", db_path=temp_db)["success"] is False
+    assert reschedule_appointment(ref2, "wrong@example.com", d1, "16:00", db_path=temp_db)["success"] is False
+
+
+def test_repro_reschedule_3_turn_without_ref_on_turn1_rejects_near_miss_email(temp_db):
+    """
+    Step 0 Repro:
+    Booking stored with user51@example.com.
+    Turn 1: "I want to reschedule my appointment" (no ref code yet)
+    Turn 2: "<APT-XXXXXX>"
+    Turn 3: "user5@example.com" (near-miss wrong email)
+    Must be handled by modify_flow (0 LLM calls), return GENERIC_MISMATCH_MSG,
+    never ask for new date/time, and leave DB unchanged.
+    """
+    from app.tools import GENERIC_MISMATCH_MSG, book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=2)).strftime("%Y-%m-%d")
+    b = book_appointment("Near Miss", "03001234567", "user51@example.com", "RAG Systems", d1, "14:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    client = FakeGroqClient([])  # Any LLM call will raise IndexError
+    agent = Agent(client=client)
+    sid = "sess-repro-3turn-nearmiss"
+
+    r1 = agent.handle_message(sid, "I want to reschedule my appointment")
+    assert r1["escalated"] is False
+    assert "reference" in r1["reply"].lower()
+
+    r2 = agent.handle_message(sid, ref)
+    assert r2["escalated"] is False
+    assert "phone" in r2["reply"].lower() or "email" in r2["reply"].lower()
+
+    r3 = agent.handle_message(sid, "user5@example.com")
+    assert r3["reply"] == GENERIC_MISMATCH_MSG
+    assert "new date" not in r3["reply"].lower()
+    assert "reschedule to" not in r3["reply"].lower()
+    assert len(client.recorded_calls) == 0
+
+
+def test_verify_contact_near_misses_and_empty_inputs():
+    """verify_contact rejects near-miss emails/phones, masked strings, plus-addressing, and empty/None inputs."""
+    from app.tools import verify_contact
+
+    rec = {"customer_phone": "+923001234567", "customer_email": "user51@example.com"}
+
+    # Exact & case/whitespace passes
+    assert verify_contact(rec, email="user51@example.com") is True
+    assert verify_contact(rec, email="USER51@example.com") is True
+    assert verify_contact(rec, email=" user51@example.com ") is True
+    assert verify_contact(rec, phone="03001234567") is True
+    assert verify_contact(rec, phone="+92 300 1234567") is True
+
+    # Near-miss emails fail
+    for bad_email in (
+        "user5@example.com",
+        "user512@example.com",
+        "1user51@example.com",
+        "user51@example.co",
+        "user51+x@example.com",
+        "u***@example.com",
+        "",
+        "   ",
+        None,
+    ):
+        assert verify_contact(rec, email=bad_email) is False
+
+    # Near-miss phones fail
+    for bad_phone in (
+        "03001234568",
+        "0300123456",
+        "",
+        "   ",
+        None,
+    ):
+        assert verify_contact(rec, phone=bad_phone) is False
+
+    # Unsupplied phone never matches unset stored phone
+    empty_rec = {"customer_phone": "", "customer_email": ""}
+    assert verify_contact(empty_rec, phone="", email="") is False
+    assert verify_contact(empty_rec, phone=None, email=None) is False
+    assert verify_contact(None, phone="03001234567", email="user51@example.com") is False
+
+
+def test_routing_active_booking_switches_to_modify_flow_and_cancel_3_turn_verification(temp_db):
+    """
+    Active booking_flow switches cleanly to modify_flow on reschedule intent without leaking email into booking_flow;
+    3-turn cancel flow rejects user5@example.com and accepts user51@example.com.
+    """
+    from app.database import get_appointment_by_ref
+    from app.tools import GENERIC_MISMATCH_MSG, book_appointment, cancel_appointment, get_now_pkt, reschedule_appointment
+
+    d1 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    b = book_appointment("Route User", "03001234567", "user51@example.com", "RAG Systems", d1, "11:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    # Direct tool checks with near-miss email
+    assert cancel_appointment(ref, "user5@example.com", db_path=temp_db)["message"] == GENERIC_MISMATCH_MSG
+    assert reschedule_appointment(ref, "user5@example.com", d1, "15:00", db_path=temp_db)["message"] == GENERIC_MISMATCH_MSG
+    assert get_appointment_by_ref(ref, db_path=temp_db)["status"] == "booked"
+
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+
+    # 1) Start booking flow, then switch to reschedule
+    sid_r = "sess-switch-from-book"
+    agent.handle_message(sid_r, "I want to book an appointment")
+    agent.handle_message(sid_r, "Test User")
+    r_sw1 = agent.handle_message(sid_r, "I want to reschedule my appointment")
+    assert "reference" in r_sw1["reply"].lower()
+    assert agent.booking_flow.is_active(sid_r) is False
+
+    r_sw2 = agent.handle_message(sid_r, ref)
+    assert "phone" in r_sw2["reply"].lower() or "email" in r_sw2["reply"].lower()
+
+    r_sw3 = agent.handle_message(sid_r, "user5@example.com")
+    assert r_sw3["reply"] == GENERIC_MISMATCH_MSG
+    assert agent.booking_flow.get_state_snapshot(sid_r).email is None
+
+    # 2) 3-turn cancel flow
+    sid_c = "sess-cancel-3turn-nearmiss"
+    r_c1 = agent.handle_message(sid_c, "I want to cancel my appointment")
+    assert "reference" in r_c1["reply"].lower()
+    r_c2 = agent.handle_message(sid_c, ref)
+    assert "phone" in r_c2["reply"].lower() or "email" in r_c2["reply"].lower()
+    r_c3 = agent.handle_message(sid_c, "user5@example.com")
+    assert r_c3["reply"] == GENERIC_MISMATCH_MSG
+    r_c4 = agent.handle_message(sid_c, "user51@example.com")
+    assert "verified" in r_c4["reply"].lower()
+    r_c5 = agent.handle_message(sid_c, "yes")
+    assert "canceled" in r_c5["reply"].lower()
+    assert get_appointment_by_ref(ref, db_path=temp_db)["status"] == "canceled"
+    assert len(client.recorded_calls) == 0

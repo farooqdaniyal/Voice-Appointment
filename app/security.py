@@ -130,11 +130,20 @@ class VerificationLockoutManager:
     all further cancel/reschedule attempts are blocked.
     """
 
-    def __init__(self, max_failures: int = 5, window_seconds: float = 900.0):
+    def __init__(
+        self,
+        max_failures: int = 5,
+        window_seconds: float = 900.0,
+        ref_max_failures: int = 10,
+        ref_window_seconds: float = 3600.0,
+    ):
         self.max_failures = max_failures
         self.window_seconds = window_seconds
+        self.ref_max_failures = ref_max_failures
+        self.ref_window_seconds = ref_window_seconds
         self.session_failures: Dict[str, List[float]] = {}
         self.ip_failures: Dict[str, List[float]] = {}
+        self.ref_failures: Dict[str, List[float]] = {}
         self.lock = threading.Lock()
 
     def is_locked(self, session_id: Optional[str], ip: Optional[str]) -> Tuple[bool, int]:
@@ -199,6 +208,65 @@ class VerificationLockoutManager:
                 pass
             return True
         return False
+
+    def reset_session(self, session_id: Optional[str]) -> None:
+        """Clear consecutive failure records for session_id upon successful verification."""
+        if not session_id:
+            return
+        with self.lock:
+            self.session_failures.pop(session_id, None)
+
+    def is_ref_locked(self, reference_code: Optional[str]) -> Tuple[bool, int]:
+        """Check if a reference code is locked out across sessions (10 failures/hour)."""
+        if not reference_code:
+            return False, 0
+        key = reference_code.strip().upper()
+        now = time.time()
+        with self.lock:
+            times = self.ref_failures.setdefault(key, [])
+            times[:] = [t for t in times if now - t < self.ref_window_seconds]
+            if len(times) >= self.ref_max_failures:
+                oldest = times[0]
+                retry_after = max(1, int(self.ref_window_seconds - (now - oldest)))
+                return True, retry_after
+            return False, 0
+
+    def record_ref_failure(
+        self,
+        reference_code: Optional[str],
+        session_id: Optional[str] = None,
+        ip: Optional[str] = None,
+        db_path: Optional[Union[str, Path]] = None,
+    ) -> bool:
+        """Record a failed verification attempt against a reference code."""
+        if not reference_code:
+            return False
+        key = reference_code.strip().upper()
+        now = time.time()
+        with self.lock:
+            times = self.ref_failures.setdefault(key, [])
+            times.append(now)
+        locked, retry_after = self.is_ref_locked(key)
+        if locked:
+            try:
+                create_security_event(
+                    event_type="verification_lockout",
+                    session_id=session_id,
+                    ip=ip,
+                    detail=f"Reference verification lockout triggered (10 failed attempts). Blocked for {retry_after}s.",
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
+            return True
+        return False
+
+    def reset_ref(self, reference_code: Optional[str]) -> None:
+        """Clear consecutive failure records for reference_code upon successful verification."""
+        if not reference_code:
+            return
+        with self.lock:
+            self.ref_failures.pop(reference_code.strip().upper(), None)
 
 
 # Default global lockout manager instance

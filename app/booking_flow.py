@@ -136,6 +136,19 @@ _INFO_QUESTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_AVAILABILITY_Q_RE = re.compile(
+    r"\b(?:slots?|times?|timings?|available|availability|open|free)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_availability_question(text: str) -> bool:
+    """Return True when user is asking which slots/times are available."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    return bool(_INFO_QUESTION_RE.search(clean) and _AVAILABILITY_Q_RE.search(clean))
+
 _CONFIRM_YES_RE = re.compile(
     r"^(?:yes|y|yeah|yep|yup|confirm(?:ed)?|haan|han|ji|ok|okay)[\s.!]*$",
     re.IGNORECASE,
@@ -940,7 +953,36 @@ class BookingFlowManager:
                     pending_confirmation=True,
                 )
 
-            # 4. Handle interruption questions mid-flow without losing state
+            # 4. Handle availability questions deterministically without overwriting stored date
+            if _is_availability_question(clean_text):
+                q_date, date_err, date_att = extract_date(clean_text)
+                if date_err:
+                    return BookingFlowResult(handled=True, reply=date_err, pending_confirmation=state.pending_confirmation)
+                target_date = q_date if date_att and q_date else state.date
+                if not target_date:
+                    target_date = get_now_pkt().strftime("%Y-%m-%d")
+                avail_res = tool_check_available_slots(target_date)
+                if not avail_res.get("success"):
+                    return BookingFlowResult(
+                        handled=True,
+                        reply=str(avail_res.get("message") or "Please choose a valid future date."),
+                        pending_confirmation=state.pending_confirmation,
+                    )
+                avail = (avail_res.get("data") or {}).get("available_slots") or []
+                if not avail:
+                    return BookingFlowResult(
+                        handled=True,
+                        reply=f"No slots are left on {target_date}. Please choose another date.",
+                        pending_confirmation=state.pending_confirmation,
+                    )
+                avail_str = _format_available_slots_12h(avail)
+                return BookingFlowResult(
+                    handled=True,
+                    reply=f"Available times on {target_date}: {avail_str}. Which time would you like?",
+                    pending_confirmation=state.pending_confirmation,
+                )
+
+            # 5. Handle interruption questions mid-flow without losing state
             if self._is_interruption_question(clean_text, state.expected_field):
                 reask = prompt_for_field(state.expected_field) if state.expected_field else prompt_for_field(
                     state.next_missing_field() or "name"

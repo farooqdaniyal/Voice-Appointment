@@ -30,8 +30,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 
-from app.booking_flow import BookingFlowManager, prompt_for_field
+from app.booking_flow import _ESCAPE_RE as _BOOKING_ESCAPE_RE, BookingFlowManager, prompt_for_field
 from app.database import create_call_log
+from app.modify_flow import ModifyFlowManager
 from app.tools import (
     BOOKING_TOOLS_SCHEMA,
     BUSINESS_END,
@@ -1272,6 +1273,7 @@ class Agent:
         self._circuit_open_until: Dict[str, float] = {}
         self.degraded: bool = False
         self.booking_flow = BookingFlowManager(ttl_seconds=SESSION_IDLE_TTL_SECONDS)
+        self.modify_flow = ModifyFlowManager(ttl_seconds=SESSION_IDLE_TTL_SECONDS)
 
     # --------------------------------------------------------------------------
     # Session Management
@@ -1786,6 +1788,7 @@ class Agent:
         verification_failed_in_turn = False
         handled_by_booking_flow = False
         reask_after_llm: Optional[str] = None
+        routed_handler = "llm"
 
         # Deterministic path: user cannot verify phone/email during cancel or reschedule
         in_cancel_or_reschedule = bool(
@@ -1796,8 +1799,14 @@ class Agent:
                 if m.get("role") in ("user", "assistant")
             )
         )
-        if in_cancel_or_reschedule and _user_cannot_verify(raw_user_text):
+        is_escape_phrase = bool(_BOOKING_ESCAPE_RE.search(raw_user_text or ""))
+        if _CANCEL_OR_RESCHEDULE_RE.search(raw_user_text or "") and not is_escape_phrase and self.booking_flow.is_active(session_id):
             self.booking_flow.reset_state(session_id)
+
+        if in_cancel_or_reschedule and _user_cannot_verify(raw_user_text):
+            routed_handler = "deterministic"
+            self.booking_flow.reset_state(session_id)
+            self.modify_flow.reset_state(session_id)
             turn_escalated = True
             escalation_reason = (
                 "Customer unable to provide phone or email verification for cancellation/rescheduling"
@@ -1806,8 +1815,22 @@ class Agent:
             turn_messages.append({"role": "assistant", "content": final_reply})
         elif _user_explicitly_requested_human(raw_user_text):
             pass
-        elif in_cancel_or_reschedule and not self.booking_flow.is_active(session_id):
-            pass
+        elif (in_cancel_or_reschedule or self.modify_flow.is_active(session_id)) and not self.booking_flow.is_active(session_id):
+            mod_res = self.modify_flow.handle_turn(
+                session_id,
+                normalized_user_text,
+                reschedule_reply_builder=lambda d: self._build_deterministic_tool_reply(d, None) or "",
+            )
+            if mod_res.handled:
+                routed_handler = "modify_flow"
+                handled_by_booking_flow = True
+                final_reply = mod_res.reply or ""
+                booking_data = mod_res.booking_data
+                canceled_data = mod_res.canceled_data
+                executed_tool_calls.extend(mod_res.tool_calls)
+                keep_pending_confirmation = mod_res.pending_confirmation
+                verification_failed_in_turn = mod_res.verification_failed_active
+                turn_messages.append({"role": "assistant", "content": final_reply})
         else:
             flow_res = self.booking_flow.handle_turn(
                 session_id,
@@ -1815,6 +1838,7 @@ class Agent:
                 confirmation_reply_builder=lambda d: self._build_deterministic_tool_reply(d, None) or "",
             )
             if flow_res.handled:
+                routed_handler = "booking_flow"
                 handled_by_booking_flow = True
                 final_reply = flow_res.reply or ""
                 booking_data = flow_res.booking_data
@@ -1826,10 +1850,12 @@ class Agent:
                 keep_pending_confirmation = flow_res.pending_confirmation
 
         if not final_reply and pending_confirmation and _is_filler_only(raw_user_text) and not _EXPLICIT_YES_NO_RE.match((raw_user_text or "").strip()):
+            routed_handler = "deterministic"
             final_reply = "Please answer yes to confirm or no to cancel."
             keep_pending_confirmation = True
             turn_messages.append({"role": "assistant", "content": final_reply})
         elif not final_reply and (_BARE_AFFIRMATIVE_RE.match((raw_user_text or "").strip()) or _is_filler_only(raw_user_text)):
+            routed_handler = "deterministic"
             if pending_choice is not None:
                 opt_x, opt_y = pending_choice
                 final_reply = f"Which one would you like: {opt_x} or {opt_y}?"
@@ -2152,7 +2178,13 @@ class Agent:
                 escalation_reason = escalation_reason or esc_msg
             final_reply = _ensure_cancel_confirmation(final_reply, canceled_data)
         if reask_after_llm and not turn_escalated and booking_data is None and canceled_data is None:
-            if reask_after_llm.lower() not in final_reply.lower():
+            reply_cats = _extract_intent_categories(final_reply)
+            reask_cats = _extract_intent_categories(reask_after_llm)
+            already_asks_same = bool(
+                reask_after_llm.lower() in final_reply.lower()
+                or (reply_cats and reask_cats and (reply_cats & reask_cats))
+            )
+            if not already_asks_same:
                 final_reply = f"{final_reply}\n\n{reask_after_llm}"
 
         # Update conversation session memory (without system prompt)
@@ -2176,6 +2208,12 @@ class Agent:
 
         # Calculate latency
         latency_ms = int((time.perf_counter() - start_time) * 1000)
+
+        logger.info(
+            "Turn routed handler=%s session=%s",
+            routed_handler,
+            self._short_session_id(session_id),
+        )
 
         # Build transcript and mask PII
         raw_transcript = f"User: {user_text}\nAssistant: {final_reply}"

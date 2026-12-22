@@ -98,14 +98,48 @@ def _slots_overlap(start_a: str, start_b: str, duration_minutes: int = SLOT_MINU
     return (a < b + duration_minutes) and (b < a + duration_minutes)
 
 
+def verify_contact(
+    record: Optional[Dict[str, Any]],
+    phone: Optional[str] = None,
+    email: Optional[str] = None,
+) -> bool:
+    """
+    Strictly verify a booking record against a supplied phone or email.
+
+    - Returns True ONLY if a supplied, non-empty phone matches after normalize_phone
+      on both sides, OR a supplied, non-empty email matches exactly after
+      strip().lower() on both sides using secrets.compare_digest.
+    - Never compares masked, truncated, or fuzzy values.
+    - Missing, empty, whitespace-only, or malformed inputs always return False.
+    """
+    if not record:
+        return False
+
+    phone_ok = False
+    if isinstance(phone, str) and phone.strip():
+        norm_in = strict_normalize_phone(phone)
+        norm_stored = strict_normalize_phone(str(record.get("customer_phone") or ""))
+        if norm_in and norm_stored:
+            phone_ok = secrets.compare_digest(norm_in, norm_stored)
+
+    email_ok = False
+    if isinstance(email, str) and email.strip():
+        clean_in = email.strip().lower()
+        clean_stored = str(record.get("customer_email") or "").strip().lower()
+        if clean_in and clean_stored and "@" in clean_in and "@" in clean_stored:
+            email_ok = secrets.compare_digest(clean_in, clean_stored)
+
+    return bool(phone_ok or email_ok)
+
+
 def _verify_booking_contact(contact_input: str, stored_phone: str, stored_email: str) -> bool:
     """Enumeration-safe contact verification matching normalized phone or case-insensitive email."""
-    phone_matches = phones_match(contact_input, stored_phone)
-    email_matches = secrets.compare_digest(
-        contact_input.strip().lower(),
-        (stored_email or "").strip().lower(),
-    )
-    return bool(phone_matches or email_matches)
+    if not contact_input or not isinstance(contact_input, str) or not contact_input.strip():
+        return False
+    rec = {"customer_phone": stored_phone, "customer_email": stored_email}
+    if "@" in contact_input:
+        return verify_contact(rec, email=contact_input)
+    return verify_contact(rec, phone=contact_input)
 
 # Generic security error message to prevent enumeration attacks
 GENERIC_MISMATCH_MSG = "The details provided do not match our records"
