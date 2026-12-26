@@ -12,7 +12,7 @@ import logging
 import re
 import threading
 import time as _time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from app.tools import (
     BUSINESS_END,
@@ -21,19 +21,30 @@ from app.tools import (
     LAST_SLOT_START,
     VALID_SERVICES,
     book_appointment as tool_book_appointment,
+    build_slot_picker,
     check_available_slots as tool_check_available_slots,
+    format_slot_range,
     format_time_12h,
     get_now_pkt,
     is_valid_email,
+    mask_email,
+    mask_phone,
     parse_and_validate_date,
 )
-from app.validation import normalize_phone as strict_normalize_phone
+from app.validation import (
+    _BARE_HOUR_RE as _VAL_BARE_HOUR_RE,
+    _TIME_24H_RE as _VAL_TIME_24H_RE,
+    _TIME_AMPM_RE as _VAL_TIME_AMPM_RE,
+    _TIME_BAJE_RE as _VAL_TIME_BAJE_RE,
+    normalize_phone as strict_normalize_phone,
+    parse_time,
+)
 
 logger = logging.getLogger(__name__)
 
 INVALID_PHONE_MSG = (
     "Please provide a valid phone number (for example, an 11-digit Pakistani number "
-    "like 03001234567 or +923001234567). For an international number, start with + "
+    "like 03XXXXXXXXX or +923XXXXXXXXX). For an international number, start with + "
     "and the country code."
 )
 
@@ -150,7 +161,7 @@ def _is_availability_question(text: str) -> bool:
     return bool(_INFO_QUESTION_RE.search(clean) and _AVAILABILITY_Q_RE.search(clean))
 
 _CONFIRM_YES_RE = re.compile(
-    r"^(?:yes|y|yeah|yep|yup|confirm(?:ed)?|haan|han|ji|ok|okay)[\s.!]*$",
+    r"^(?:yes|y|yeah|yep|confirm(?:ed)?|haan|ji|ok\s+yes|ok|okay)[\s.!]*$",
     re.IGNORECASE,
 )
 _CONFIRM_NO_RE = re.compile(
@@ -159,9 +170,30 @@ _CONFIRM_NO_RE = re.compile(
 )
 
 _CHANGE_FIELD_RE = re.compile(
-    r"\b(?:change|update|modify|edit|switch|make\s+it)\b",
+    r"\b(?:change|update|modify|edit|switch|fix|correct|make\s+it)\b",
     re.IGNORECASE,
 )
+
+_EDIT_OR_WRONG_RE = re.compile(
+    r"\b(?:wrong|incorrect|mistake|typo|galat|ghalat|sahi\s+nahi|change|update|modify|edit|fix|correct|switch)\b",
+    re.IGNORECASE,
+)
+
+_PUSHBACK_RE = re.compile(
+    r"\b(?:you\s+(?:already\s+)?have\s+(?:my|that|it)|i\s+(?:already\s+)?(?:gave|shared|provided|sent|told)\s+(?:you\s+)?(?:my|that|it)?|already\s+(?:gave|provided|shared|sent)|pehle\s+(?:de|bata)\s+diya)\b",
+    re.IGNORECASE,
+)
+
+_FIELD_KEYWORD_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+    ("name", re.compile(r"\b(?:name|naam)\b", re.IGNORECASE)),
+    ("service", re.compile(r"\b(?:service|services|kaam)\b", re.IGNORECASE)),
+    ("date", re.compile(r"\b(?:date|day|tarikh|din)\b", re.IGNORECASE)),
+    ("time", re.compile(r"\b(?:time|slot|timing|timings|waqt)\b", re.IGNORECASE)),
+    ("phone", re.compile(r"\b(?:phone|number|mobile|contact|raabta)\b", re.IGNORECASE)),
+    ("email", re.compile(r"\b(?:email|e-mail|mail|gmail)\b", re.IGNORECASE)),
+)
+
+MAX_EDITS_PER_BOOKING = 5
 
 _NAME_PREFIX_RE = re.compile(
     r"^(?:my\s+name\s+is|i\s+am|i'm|im|this\s+is|name\s+is|mera\s+naam|naam)\s+",
@@ -210,6 +242,10 @@ class BookingState:
     expected_field: Optional[str] = None
     pending_confirmation: bool = False
     pending_summary: Optional[str] = None
+    user_confirmed: bool = False
+    edit_count: int = 0
+    awaiting_edit_field_choice: bool = False
+    pushback_fields: Set[str] = field(default_factory=set)
     invalid_phone_attempts: int = 0
     last_active: float = field(default_factory=_time.time)
 
@@ -229,6 +265,9 @@ class BookingFlowResult:
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
     pending_confirmation: bool = False
     pass_to_llm_with_reask: Optional[str] = None
+    ui_hint: Optional[str] = None
+    options: Optional[List[str]] = None
+    slot_picker: Optional[Dict[str, Any]] = None
 
 
 def extract_service(text: str) -> Optional[str]:
@@ -269,18 +308,6 @@ def extract_name(text: str) -> Tuple[Optional[str], Optional[str]]:
     if len(words) == 1 and cleaned.lower() in _NON_NAME_WORDS:
         return None, "Please provide your full name so I can include it on your booking."
     return cleaned, None
-
-
-def _next_occurrence_date(month: int, day: int, now_date: date) -> Optional[date]:
-    """Return the next occurrence of (month, day) on or after now_date."""
-    for yr in (now_date.year, now_date.year + 1, now_date.year + 2):
-        try:
-            candidate = date(yr, month, day)
-        except ValueError:
-            continue
-        if candidate >= now_date:
-            return candidate
-    return None
 
 
 def extract_date(text: str) -> Tuple[Optional[str], Optional[str], bool]:
@@ -326,19 +353,16 @@ def extract_date(text: str) -> Tuple[Optional[str], Optional[str], bool]:
         else:
             return None, None, False
 
-        if year_str:
-            try:
-                candidate_iso = date(int(year_str), month_num, day_num).strftime("%Y-%m-%d")
-            except ValueError:
-                return None, "That calendar date does not exist. Please provide a valid date.", True
-        else:
-            nxt = _next_occurrence_date(month_num, day_num, today_pkt)
-            if nxt is None:
-                return None, "That calendar date does not exist. Please provide a valid date.", True
-            candidate_iso = nxt.strftime("%Y-%m-%d")
+        target_year = int(year_str) if year_str else today_pkt.year
+        try:
+            candidate_iso = date(target_year, month_num, day_num).strftime("%Y-%m-%d")
+        except ValueError:
+            return None, "That calendar date does not exist. Please provide a valid date.", True
 
     validated = parse_and_validate_date(candidate_iso)
     if isinstance(validated, str):
+        if "past date" in validated.lower():
+            return None, "That is a past date. Please choose today or a future date.", True
         return None, validated, True
     return candidate_iso, None, True
 
@@ -346,82 +370,51 @@ def extract_date(text: str) -> Tuple[Optional[str], Optional[str], bool]:
 def extract_time(text: str, allow_bare_hour: bool = False) -> Tuple[Optional[str], Optional[str], bool]:
     """
     Extract and validate a time slot (whole hour between 11:00 and 20:00 PKT).
+    Delegates to shared app.validation.parse_time.
     Returns (hh_mm, error_message, attempted_time_parse).
     """
     raw = (text or "").strip()
     if not raw:
         return None, None, False
 
-    hour: Optional[int] = None
-    minute: int = 0
-    attempted = False
-
-    m_ampm = _TIME_AMPM_RE.search(raw)
-    if m_ampm:
-        attempted = True
-        h = int(m_ampm.group(1))
-        minute = int(m_ampm.group(2) or 0)
-        ampm = m_ampm.group(3).lower()
-        if not (1 <= h <= 12 and 0 <= minute <= 59):
-            return None, "Invalid time format. Please choose a whole-hour slot between 11:00 AM and 8:00 PM PKT.", True
-        if ampm == "am":
-            hour = 0 if h == 12 else h
-        else:
-            hour = 12 if h == 12 else h + 12
-    else:
-        m_24 = _TIME_24H_RE.search(raw)
-        if m_24:
-            attempted = True
-            h = int(m_24.group(1))
-            minute = int(m_24.group(2))
-            if not (0 <= h <= 23 and 0 <= minute <= 59):
-                return None, "Invalid time format. Please choose a whole-hour slot between 11:00 AM and 8:00 PM PKT.", True
-            if 1 <= h <= 8:
-                hour = h + 12
-            else:
-                hour = h
-        else:
-            m_baje = _TIME_BAJE_RE.search(raw)
-            if m_baje:
-                attempted = True
-                h = int(m_baje.group(1))
-                hour = h + 12 if 1 <= h <= 8 else h
-            elif allow_bare_hour:
-                m_bare = _BARE_HOUR_RE.match(_strip_fillers(raw))
-                if m_bare:
-                    attempted = True
-                    h = int(m_bare.group(1))
-                    if 1 <= h <= 8:
-                        hour = h + 12
-                    else:
-                        hour = h
-
-    if not attempted or hour is None:
+    candidate = _strip_fillers(raw) if allow_bare_hour else raw
+    res = parse_time(candidate, allow_bare_hour=allow_bare_hour)
+    if not res.attempted:
         return None, None, False
 
-    if minute != 0:
+    if res.status == "ok":
+        return res.time, None, True
+
+    slots_list = _format_available_slots_12h(DAILY_SLOTS)
+    if res.status == "out_of_hours":
         return (
             None,
             (
-                f"Appointments are 60-minute whole-hour slots only (not :{minute:02d}). "
-                f"Please choose a whole-hour time between {format_time_12h(BUSINESS_START)} and {format_time_12h(LAST_SLOT_START)} PKT."
+                f"That time is outside our business hours. "
+                f"We're open {format_time_12h(BUSINESS_START)} to {format_time_12h(BUSINESS_END)} PKT "
+                f"(last slot starts {format_time_12h(LAST_SLOT_START)}). "
+                f"Valid whole-hour slots: {slots_list}."
             ),
             True,
         )
 
-    slot_24 = f"{hour:02d}:00"
-    if slot_24 not in DAILY_SLOTS:
+    if res.status == "ambiguous_multiple":
+        opts = ", ".join(format_slot_range(t) if ":" in t else t for t in res.times)
         return (
             None,
-            (
-                f"That time is outside our business hours ({format_time_12h(BUSINESS_START)} to {format_time_12h(BUSINESS_END)} PKT; "
-                f"last slot starts at {format_time_12h(LAST_SLOT_START)}). "
-                f"Please choose a whole-hour time between {format_time_12h(BUSINESS_START)} and {format_time_12h(LAST_SLOT_START)} PKT."
-            ),
+            f"I noticed multiple times ({opts}). Which time slot would you like?",
             True,
         )
 
-    return slot_24, None, True
+    # not_whole_hour or invalid
+    return (
+        None,
+        (
+            f"Please choose a whole-hour slot between {format_time_12h(BUSINESS_START)} "
+            f"and {format_time_12h(LAST_SLOT_START)} PKT. Valid slots: {slots_list}."
+        ),
+        True,
+    )
 
 
 def extract_phone(text: str) -> Tuple[Optional[str], Optional[str], bool]:
@@ -497,21 +490,25 @@ def extract_email(text: str, allow_spoken: bool = False) -> Tuple[Optional[str],
     return None, None, False
 
 
-def build_booking_summary(state: BookingState) -> str:
-    """Build the deterministic 6-field confirmation summary."""
-    assert state.date and state.time
-    dt = datetime.strptime(state.date, "%Y-%m-%d")
-    weekday = dt.strftime("%A")
-    time_12h = format_time_12h(state.time)
+def build_booking_summary(state: BookingState, mask_contacts: bool = False) -> str:
+    """Build the deterministic 6-field confirmation summary (optionally masking PII)."""
+    date_part = state.date or "Not set"
+    if state.date:
+        dt = datetime.strptime(state.date, "%Y-%m-%d")
+        date_part = f"{dt.strftime('%A')}, {state.date}"
+    time_part = format_slot_range(state.time) if state.time else "Not set"
+    phone_val = mask_phone(state.phone) if (mask_contacts and state.phone) else (state.phone or "Not set")
+    email_val = mask_email(state.email) if (mask_contacts and state.email) else (state.email or "Not set")
+    prompt_line = "Confirm (yes/no), or tell me which detail to change." if mask_contacts else "Please confirm (yes/no)."
     return (
         "Please confirm your booking details:\n"
-        f"Name: {state.name}\n"
-        f"Service: {state.service}\n"
-        f"Date: {weekday}, {state.date}\n"
-        f"Time: {time_12h} PKT\n"
-        f"Phone: {state.phone}\n"
-        f"Email: {state.email}\n"
-        "Please confirm (yes/no)."
+        f"Name: {state.name or 'Not set'}\n"
+        f"Service: {state.service or 'Not set'}\n"
+        f"Date: {date_part}\n"
+        f"Time: {time_part}\n"
+        f"Phone: {phone_val}\n"
+        f"Email: {email_val}\n"
+        f"{prompt_line}"
     )
 
 
@@ -536,7 +533,7 @@ def prompt_for_field(field_name: str) -> str:
 
 
 def _format_available_slots_12h(slots: List[str]) -> str:
-    return ", ".join(format_time_12h(s) for s in slots)
+    return ", ".join(format_slot_range(s) for s in slots)
 
 
 class BookingFlowManager:
@@ -595,6 +592,24 @@ class BookingFlowManager:
         snap = self.get_state_snapshot(session_id)
         return bool(snap and snap.active)
 
+    @staticmethod
+    def _clear_state_fields(state: BookingState) -> None:
+        state.active = False
+        state.name = None
+        state.service = None
+        state.date = None
+        state.time = None
+        state.phone = None
+        state.email = None
+        state.expected_field = None
+        state.pending_confirmation = False
+        state.pending_summary = None
+        state.user_confirmed = False
+        state.edit_count = 0
+        state.awaiting_edit_field_choice = False
+        state.pushback_fields.clear()
+        state.invalid_phone_attempts = 0
+
     def reset_state(self, session_id: str) -> None:
         """Clear booking state for session_id."""
         with self._manager_lock:
@@ -603,17 +618,7 @@ class BookingFlowManager:
             return
         lock, state = entry
         with lock:
-            state.active = False
-            state.name = None
-            state.service = None
-            state.date = None
-            state.time = None
-            state.phone = None
-            state.email = None
-            state.expected_field = None
-            state.pending_confirmation = False
-            state.pending_summary = None
-            state.invalid_phone_attempts = 0
+            self._clear_state_fields(state)
 
     @staticmethod
     def _is_booking_entry(user_text: str) -> bool:
@@ -676,7 +681,7 @@ class BookingFlowManager:
         if state.time in available:
             return None
 
-        chosen_12h = format_time_12h(state.time)
+        chosen_12h = format_slot_range(state.time)
         state.time = None
         if not available:
             failed_date = state.date
@@ -685,7 +690,7 @@ class BookingFlowManager:
             return f"Sorry, no slots are available on {failed_date}. Please choose another date."
         state.expected_field = "time"
         return (
-            f"Sorry, {chosen_12h} on {state.date} is not available. "
+            f"That slot was just taken ({chosen_12h} on {state.date} is not available). "
             f"Available slots for {state.date}: {_format_available_slots_12h(available)}. "
             "Which time slot would you like?"
         )
@@ -732,11 +737,11 @@ class BookingFlowManager:
             info["extracted_any"] = True
             if state.time is None or is_change:
                 state.time = hh_mm
-            remainder = _TIME_AMPM_RE.sub(" ", remainder)
-            remainder = _TIME_24H_RE.sub(" ", remainder)
-            remainder = _TIME_BAJE_RE.sub(" ", remainder)
+            remainder = _VAL_TIME_AMPM_RE.sub(" ", remainder)
+            remainder = _VAL_TIME_24H_RE.sub(" ", remainder)
+            remainder = _VAL_TIME_BAJE_RE.sub(" ", remainder)
             if allow_bare:
-                remainder = _BARE_HOUR_RE.sub(" ", remainder)
+                remainder = _VAL_BARE_HOUR_RE.sub(" ", remainder)
 
         email_val, email_err, _ = extract_email(text, allow_spoken=(state.expected_field == "email"))
         if email_err:
@@ -781,30 +786,297 @@ class BookingFlowManager:
         remainder = re.sub(r"[,.;:!?\s]+", " ", remainder).strip()
         return None, info, remainder
 
-    def _advance_or_summarize(self, state: BookingState) -> str:
-        """Validate slot if date+time known, then either ask next missing field or build summary."""
+    @staticmethod
+    def _detect_named_field(text: str) -> Optional[str]:
+        """Detect which booking field the user is referring to via English/Roman Urdu keywords."""
+        for fname, pat in _FIELD_KEYWORD_PATTERNS:
+            if pat.search(text or ""):
+                return fname
+        return None
+
+    def next_step(self, state: BookingState, prefix: str = "", time_added: bool = False) -> BookingFlowResult:
+        """
+        Single shared routing function for normal & edit flows:
+        - Re-validates slot availability (working hours, not-in-past, check_available_slots)
+          whenever date and time are present.
+        - Finds the first missing field in FIELD_ORDER; if all 6 are valid, builds the
+          confirmation summary and sets pending_confirmation=True, user_confirmed=False.
+        """
         slot_err = self._validate_slot_availability(state)
         if slot_err:
             state.pending_confirmation = False
             state.pending_summary = None
-            return slot_err
+            state.user_confirmed = False
+            ui_hint, options, slot_picker = self._ui_hint_for_state(state)
+            return BookingFlowResult(
+                handled=True,
+                reply=f"{prefix}{slot_err}".strip(),
+                pending_confirmation=False,
+                ui_hint=ui_hint,
+                options=options,
+                slot_picker=slot_picker,
+            )
 
         next_field = state.next_missing_field()
         if next_field is not None:
             state.expected_field = next_field
             state.pending_confirmation = False
             state.pending_summary = None
+            state.user_confirmed = False
             if next_field == "name":
-                return "Got it. What is your full name?" if any(
-                    getattr(state, f) for f in ("service", "date", "time", "phone", "email")
-                ) else prompt_for_field("name")
-            return prompt_for_field(next_field)
+                prompt_txt = (
+                    "Got it. What is your full name?"
+                    if any(getattr(state, f) for f in ("service", "date", "time", "phone", "email"))
+                    else prompt_for_field("name")
+                )
+            else:
+                prompt_txt = prompt_for_field(next_field)
+            if time_added and state.time and "Got it," not in prefix:
+                prefix = f"{prefix}Got it, {format_slot_range(state.time)}. "
+            ui_hint, options, slot_picker = self._ui_hint_for_state(state)
+            return BookingFlowResult(
+                handled=True,
+                reply=f"{prefix}{prompt_txt}".strip(),
+                pending_confirmation=False,
+                ui_hint=ui_hint,
+                options=options,
+                slot_picker=slot_picker,
+            )
 
         summary = build_booking_summary(state)
         state.expected_field = None
         state.pending_confirmation = True
         state.pending_summary = summary
-        return summary
+        state.user_confirmed = False
+        return BookingFlowResult(
+            handled=True,
+            reply=f"{prefix}{summary}".strip(),
+            pending_confirmation=True,
+        )
+
+    def _advance_or_summarize(self, state: BookingState) -> str:
+        """Compatibility wrapper returning reply text from next_step(state)."""
+        return self.next_step(state).reply or ""
+
+    @staticmethod
+    def _ui_hint_for_state(
+        state: BookingState,
+    ) -> Tuple[Optional[str], Optional[List[str]], Optional[Dict[str, Any]]]:
+        if state.active and not state.pending_confirmation:
+            if state.expected_field == "service":
+                return "service_choice", list(VALID_SERVICES), None
+            if state.expected_field == "time" and state.date:
+                picker = build_slot_picker(state.date)
+                if picker is not None:
+                    return "time_choice", None, picker
+        return None, None, None
+
+    @staticmethod
+    def _service_ui_hint(state: BookingState) -> Tuple[Optional[str], Optional[List[str]]]:
+        if state.active and not state.pending_confirmation and state.expected_field == "service":
+            return "service_choice", list(VALID_SERVICES)
+        return None, None
+
+    def _handle_confirmation_edit(self, clean_text: str, state: BookingState) -> BookingFlowResult:
+        """Handle inline field edit requests while pending_confirmation is active."""
+        if state.edit_count >= MAX_EDITS_PER_BOOKING:
+            return BookingFlowResult(
+                handled=True,
+                reply=(
+                    f"{state.pending_summary}\n"
+                    f"You have reached the maximum number of edits ({MAX_EDITS_PER_BOOKING}). "
+                    "You can confirm above, say 'start over' to restart, or ask to speak with a human."
+                ),
+                pending_confirmation=True,
+            )
+
+        # Any edit invalidates prior confirmation
+        state.pending_confirmation = False
+        state.pending_summary = None
+        state.user_confirmed = False
+        state.awaiting_edit_field_choice = False
+
+        named_field = self._detect_named_field(clean_text)
+        # Also infer field if user directly supplied a service/date/time/phone/email without naming it
+        if named_field is None and extract_service(clean_text) is not None:
+            named_field = "service"
+
+        if named_field is None:
+            state.awaiting_edit_field_choice = True
+            return BookingFlowResult(
+                handled=True,
+                reply="Which detail would you like to change: name, service, date, time, phone or email?",
+                pending_confirmation=False,
+            )
+
+        # Handle name edit (e.g. "change name to Ali" vs "name is wrong")
+        if named_field == "name":
+            stripped = re.sub(
+                r"^.*\b(?:name|naam)\s+(?:to|is|ko|should\s+be)\s+",
+                "",
+                clean_text,
+                flags=re.IGNORECASE,
+            ).strip()
+            has_inline_name = (
+                stripped != clean_text.strip()
+                and stripped
+                and not _EDIT_OR_WRONG_RE.search(stripped)
+            )
+            state.name = None
+            state.expected_field = "name"
+            if has_inline_name:
+                name_val, name_err = extract_name(stripped)
+                if name_err:
+                    return BookingFlowResult(handled=True, reply=name_err, pending_confirmation=False)
+                state.name = name_val
+                state.edit_count += 1
+            return self.next_step(state)
+
+        # Clear the target field so next_step asks only for it if no new value was provided
+        setattr(state, named_field, None)
+        state.expected_field = named_field
+
+        # Check if the same message already includes a new value for that field
+        has_inline_candidate = False
+        if named_field == "service":
+            has_inline_candidate = extract_service(clean_text) is not None
+        elif named_field == "date":
+            has_inline_candidate = extract_date(clean_text)[2]
+        elif named_field == "time":
+            has_inline_candidate = extract_time(clean_text, allow_bare_hour=False)[2]
+        elif named_field == "phone":
+            has_inline_candidate = bool(re.search(r"\d{3,}", clean_text))
+        elif named_field == "email":
+            has_inline_candidate = "@" in clean_text or (" at " in clean_text.lower() and " dot " in clean_text.lower())
+
+        if has_inline_candidate:
+            err, info, _ = self._extract_unambiguous_fields(clean_text, state, is_change=True)
+            if err:
+                return BookingFlowResult(handled=True, reply=err, pending_confirmation=False)
+            if getattr(state, named_field) is not None:
+                state.edit_count += 1
+                return self.next_step(state, time_added=(state.time is not None))
+
+        # No new value in this message (e.g. "sorry email is wrong"): count edit and ask only for that field
+        state.edit_count += 1
+        return self.next_step(state)
+
+    def _handle_pushback(self, clean_text: str, state: BookingState) -> Optional[BookingFlowResult]:
+        """Handle user pushback ('you have my number', 'I already gave it') without repeating or escalating."""
+        target_field = self._detect_named_field(clean_text) or state.expected_field
+        if not target_field:
+            return None
+        val = getattr(state, target_field, None)
+        if not val:
+            return None
+
+        if target_field in state.pushback_fields:
+            missing = state.next_missing_field()
+            if missing is None:
+                state.pending_confirmation = True
+                state.pending_summary = build_booking_summary(state)
+                return BookingFlowResult(
+                    handled=True,
+                    reply="Please reply yes to confirm, no to cancel, or name the detail you would like to update.",
+                    pending_confirmation=True,
+                )
+            state.expected_field = missing
+            return BookingFlowResult(
+                handled=True,
+                reply=f"I still need your {missing} to complete the booking. {prompt_for_field(missing)}",
+                pending_confirmation=False,
+            )
+
+        state.pushback_fields.add(target_field)
+        masked_summary = build_booking_summary(state, mask_contacts=True)
+        if state.next_missing_field() is None:
+            state.pending_confirmation = True
+            state.pending_summary = build_booking_summary(state)
+        return BookingFlowResult(
+            handled=True,
+            reply=masked_summary,
+            pending_confirmation=state.pending_confirmation,
+        )
+
+    def handle_slot_handoff(
+        self,
+        session_id: str,
+        date: Optional[str],
+        time_slot: Optional[str],
+    ) -> BookingFlowResult:
+        """
+        Handle structured Check-Slots -> 'Book this slot' handoff through /chat.
+        Treats client values as untrusted; validates date, time_slot, and availability.
+        """
+        parsed_dt = parse_and_validate_date((date or "").strip())
+        if isinstance(parsed_dt, str):
+            return BookingFlowResult(
+                handled=True,
+                reply=parsed_dt,
+                pending_confirmation=False,
+            )
+        clean_date = parsed_dt.strftime("%Y-%m-%d")
+
+        t_res = parse_time((time_slot or "").strip(), allow_bare_hour=False)
+        if t_res.status != "ok" or not t_res.time:
+            picker = build_slot_picker(clean_date)
+            if t_res.status == "out_of_hours":
+                msg = (
+                    f"We're open {format_time_12h(BUSINESS_START)} to {format_time_12h(BUSINESS_END)} PKT "
+                    f"(last slot starts {format_time_12h(LAST_SLOT_START)}). Please choose a valid slot."
+                )
+            else:
+                msg = (
+                    f"Please choose a whole-hour slot between {format_time_12h(BUSINESS_START)} "
+                    f"and {format_time_12h(LAST_SLOT_START)} PKT."
+                )
+            return BookingFlowResult(
+                handled=True,
+                reply=msg,
+                pending_confirmation=False,
+                ui_hint="time_choice" if picker else None,
+                slot_picker=picker,
+            )
+
+        clean_time = t_res.time
+        avail_res = tool_check_available_slots(clean_date)
+        if not avail_res.get("success"):
+            return BookingFlowResult(
+                handled=True,
+                reply=str(avail_res.get("message") or "Please choose a valid future date."),
+                pending_confirmation=False,
+            )
+
+        available = (avail_res.get("data") or {}).get("available_slots") or []
+        if clean_time not in available:
+            picker = (avail_res.get("data") or {}).get("slot_picker")
+            chosen_disp = format_slot_range(clean_time)
+            return BookingFlowResult(
+                handled=True,
+                reply=(
+                    f"That slot was just taken ({chosen_disp} on {clean_date} is not available). "
+                    "Please choose another available slot."
+                ),
+                pending_confirmation=False,
+                ui_hint="time_choice" if picker else None,
+                slot_picker=picker,
+            )
+
+        lock, state = self._get_session_entry(session_id)
+        with lock:
+            self._clear_state_fields(state)
+            state.active = True
+            state.date = clean_date
+            state.time = clean_time
+            state.expected_field = "name"
+            prefix = f"Got it, {format_slot_range(clean_time)} on {clean_date}. "
+            return BookingFlowResult(
+                handled=True,
+                reply=f"{prefix}What is your full name?",
+                pending_confirmation=False,
+                ui_hint=None,
+                slot_picker=None,
+            )
 
     def handle_turn(
         self,
@@ -826,6 +1098,7 @@ class BookingFlowManager:
             if not state.active:
                 if not self._is_booking_entry(clean_text):
                     return BookingFlowResult(handled=False)
+                self._clear_state_fields(state)
                 state.active = True
                 err, _, remainder = self._extract_unambiguous_fields(clean_text, state, is_change=False)
                 if err:
@@ -834,12 +1107,7 @@ class BookingFlowManager:
                     name_val, _ = extract_name(remainder)
                     if name_val is not None:
                         state.name = name_val
-                reply = self._advance_or_summarize(state)
-                return BookingFlowResult(
-                    handled=True,
-                    reply=reply,
-                    pending_confirmation=state.pending_confirmation,
-                )
+                return self.next_step(state, time_added=(state.time is not None))
 
             # 2. Active flow: handle escape words and reschedule/cancel switch
             if _ESCAPE_RE.search(clean_text):
@@ -857,6 +1125,7 @@ class BookingFlowManager:
             # 3. Pending confirmation branch
             if state.pending_confirmation and state.pending_summary:
                 if _CONFIRM_YES_RE.match(_strip_fillers(clean_text)) or _CONFIRM_YES_RE.match(clean_text):
+                    state.user_confirmed = True
                     # Execute booking directly in Python with user_confirmed=True
                     args = {
                         "customer_name": state.name or "",
@@ -865,7 +1134,7 @@ class BookingFlowManager:
                         "service_type": state.service or "",
                         "date": state.date or "",
                         "time_slot": state.time or "",
-                        "user_confirmed": True,
+                        "user_confirmed": state.user_confirmed,
                     }
                     result = tool_book_appointment(
                         customer_name=args["customer_name"],
@@ -882,10 +1151,10 @@ class BookingFlowManager:
                             reply = confirmation_reply_builder(data)
                         else:
                             ref = data.get("reference_code", "")
-                            t12 = format_time_12h(data.get("time_slot", ""))
+                            t_disp = data.get("time_display") or format_slot_range(data.get("time_slot", ""))
                             reply = (
                                 f"Your {data.get('service_type', 'appointment')} appointment is confirmed "
-                                f"for {data.get('formatted_date') or data.get('date', '')} at {t12} PKT. "
+                                f"for {data.get('formatted_date') or data.get('date', '')} at {t_disp}. "
                                 f"Reference code: {ref}."
                             )
                         return BookingFlowResult(
@@ -907,8 +1176,15 @@ class BookingFlowManager:
                         avail = (avail_res.get("data") or {}).get("available_slots") or []
                         if avail:
                             reply = (
-                                f"{msg} Available slots for {state.date}: "
+                                f"That slot was just taken — {msg} Available slots for {state.date}: "
                                 f"{_format_available_slots_12h(avail)}. Which time slot would you like?"
+                            )
+                            return BookingFlowResult(
+                                handled=True,
+                                reply=reply,
+                                pending_confirmation=False,
+                                ui_hint="time_choice",
+                                slot_picker=(avail_res.get("data") or {}).get("slot_picker"),
                             )
                         else:
                             state.date = None
@@ -926,19 +1202,18 @@ class BookingFlowManager:
                         pending_confirmation=False,
                     )
 
-                # Allow field updates while summary is pending (e.g. "change the time to 5 PM" or quick-reply service pill)
-                if _CHANGE_FIELD_RE.search(clean_text) or extract_service(clean_text) is not None:
-                    state.pending_confirmation = False
-                    state.pending_summary = None
-                    err, _, _ = self._extract_unambiguous_fields(clean_text, state, is_change=True)
-                    if err:
-                        return BookingFlowResult(handled=True, reply=err, pending_confirmation=False)
-                    reply = self._advance_or_summarize(state)
-                    return BookingFlowResult(
-                        handled=True,
-                        reply=reply,
-                        pending_confirmation=state.pending_confirmation,
-                    )
+                # Inline field edits / wrong-field corrections while pending_confirmation is active
+                if (
+                    _EDIT_OR_WRONG_RE.search(clean_text)
+                    or _CHANGE_FIELD_RE.search(clean_text)
+                    or extract_service(clean_text) is not None
+                ):
+                    return self._handle_confirmation_edit(clean_text, state)
+
+                if _PUSHBACK_RE.search(clean_text):
+                    pb = self._handle_pushback(clean_text, state)
+                    if pb is not None:
+                        return pb
 
                 if self._is_interruption_question(clean_text, None):
                     return BookingFlowResult(
@@ -949,9 +1224,19 @@ class BookingFlowManager:
 
                 return BookingFlowResult(
                     handled=True,
-                    reply="Please answer yes to confirm or no to cancel.",
+                    reply="Please reply yes to confirm, or tell me what to change.",
                     pending_confirmation=True,
                 )
+
+            # 3b. Awaiting which field to edit after vague "something is wrong"
+            if state.awaiting_edit_field_choice:
+                return self._handle_confirmation_edit(clean_text, state)
+
+            # 3c. Pushback / already-provided guard mid-flow
+            if _PUSHBACK_RE.search(clean_text):
+                pb = self._handle_pushback(clean_text, state)
+                if pb is not None:
+                    return pb
 
             # 4. Handle availability questions deterministically without overwriting stored date
             if _is_availability_question(clean_text):
@@ -980,6 +1265,8 @@ class BookingFlowManager:
                     handled=True,
                     reply=f"Available times on {target_date}: {avail_str}. Which time would you like?",
                     pending_confirmation=state.pending_confirmation,
+                    ui_hint="time_choice" if not state.pending_confirmation else None,
+                    slot_picker=(avail_res.get("data") or {}).get("slot_picker") if not state.pending_confirmation else None,
                 )
 
             # 5. Handle interruption questions mid-flow without losing state
@@ -1001,23 +1288,27 @@ class BookingFlowManager:
                     state.expected_field = "name"
                     return BookingFlowResult(handled=True, reply=name_err, pending_confirmation=False)
                 state.name = name_val
-                reply = self._advance_or_summarize(state)
-                return BookingFlowResult(handled=True, reply=reply, pending_confirmation=state.pending_confirmation)
+                return self.next_step(state, time_added=(state.time is not None))
 
+            prev_time = state.time
             err, info, remainder = self._extract_unambiguous_fields(clean_text, state, is_change=is_change)
             if err:
-                return BookingFlowResult(handled=True, reply=err, pending_confirmation=False)
+                ui_hint, options, slot_picker = self._ui_hint_for_state(state)
+                return BookingFlowResult(
+                    handled=True,
+                    reply=err,
+                    pending_confirmation=False,
+                    ui_hint=ui_hint,
+                    options=options,
+                    slot_picker=slot_picker,
+                )
 
+            time_added = (prev_time is None and state.time is not None)
             service_ack = f"Updated service to {state.service}. " if info.get("service_replaced") and state.service else ""
 
             # If message contained unambiguous fields and no meaningful non-field remainder, advance immediately
             if info.get("extracted_any") and not remainder:
-                reply = self._advance_or_summarize(state)
-                return BookingFlowResult(
-                    handled=True,
-                    reply=f"{service_ack}{reply}".strip(),
-                    pending_confirmation=state.pending_confirmation,
-                )
+                return self.next_step(state, prefix=service_ack, time_added=time_added)
 
             # 6. Treat only the remainder (or clean_text if nothing extracted) as the answer for expected_field
             candidate_for_expected = remainder if info.get("extracted_any") else clean_text
@@ -1027,12 +1318,7 @@ class BookingFlowManager:
                 name_val, name_err = extract_name(candidate_for_expected)
                 if name_val is not None:
                     state.name = name_val
-                    reply = self._advance_or_summarize(state)
-                    return BookingFlowResult(
-                        handled=True,
-                        reply=f"{service_ack}{reply}".strip(),
-                        pending_confirmation=state.pending_confirmation,
-                    )
+                    return self.next_step(state, prefix=service_ack)
                 return BookingFlowResult(
                     handled=True,
                     reply=f"{service_ack}{name_err or prompt_for_field('name')}".strip(),
@@ -1049,13 +1335,10 @@ class BookingFlowManager:
                             + "."
                         ),
                         pending_confirmation=False,
+                        ui_hint="service_choice",
+                        options=list(VALID_SERVICES),
                     )
-                reply = self._advance_or_summarize(state)
-                return BookingFlowResult(
-                    handled=True,
-                    reply=f"{service_ack}{reply}".strip(),
-                    pending_confirmation=state.pending_confirmation,
-                )
+                return self.next_step(state, prefix=service_ack)
 
             if expected == "date":
                 if state.date is None:
@@ -1064,30 +1347,25 @@ class BookingFlowManager:
                         reply="Please provide a valid date (for example, 2026-12-25, Dec 25, or tomorrow).",
                         pending_confirmation=False,
                     )
-                reply = self._advance_or_summarize(state)
-                return BookingFlowResult(
-                    handled=True,
-                    reply=f"{service_ack}{reply}".strip(),
-                    pending_confirmation=state.pending_confirmation,
-                )
+                return self.next_step(state, prefix=service_ack)
 
             if expected == "time":
                 if state.time is None:
+                    slots_list = _format_available_slots_12h(DAILY_SLOTS)
+                    ui_hint, options, slot_picker = self._ui_hint_for_state(state)
                     return BookingFlowResult(
                         handled=True,
                         reply=(
-                            f"Please choose a valid whole-hour time between "
-                            f"{format_time_12h(BUSINESS_START)} and {format_time_12h(LAST_SLOT_START)} PKT "
-                            "(for example, 1:00 PM or 4:00 PM)."
+                            f"Please choose a whole-hour slot between "
+                            f"{format_time_12h(BUSINESS_START)} and {format_time_12h(LAST_SLOT_START)} PKT. "
+                            f"Valid slots: {slots_list}."
                         ),
                         pending_confirmation=False,
+                        ui_hint=ui_hint,
+                        options=options,
+                        slot_picker=slot_picker,
                     )
-                reply = self._advance_or_summarize(state)
-                return BookingFlowResult(
-                    handled=True,
-                    reply=f"{service_ack}{reply}".strip(),
-                    pending_confirmation=state.pending_confirmation,
-                )
+                return self.next_step(state, prefix=service_ack, time_added=time_added)
 
             if expected == "phone":
                 if state.phone is None:
@@ -1107,12 +1385,7 @@ class BookingFlowManager:
                         reply=msg,
                         pending_confirmation=False,
                     )
-                reply = self._advance_or_summarize(state)
-                return BookingFlowResult(
-                    handled=True,
-                    reply=f"{service_ack}{reply}".strip(),
-                    pending_confirmation=state.pending_confirmation,
-                )
+                return self.next_step(state, prefix=service_ack)
 
             if expected == "email":
                 if state.email is None:
@@ -1121,17 +1394,7 @@ class BookingFlowManager:
                         reply="Invalid email address. Please provide a valid email address (for example, name@example.com).",
                         pending_confirmation=False,
                     )
-                reply = self._advance_or_summarize(state)
-                return BookingFlowResult(
-                    handled=True,
-                    reply=f"{service_ack}{reply}".strip(),
-                    pending_confirmation=state.pending_confirmation,
-                )
+                return self.next_step(state, prefix=service_ack)
 
             # 7. Fallback advance when active without expected_field
-            reply = self._advance_or_summarize(state)
-            return BookingFlowResult(
-                handled=True,
-                reply=f"{service_ack}{reply}".strip(),
-                pending_confirmation=state.pending_confirmation,
-            )
+            return self.next_step(state, prefix=service_ack)

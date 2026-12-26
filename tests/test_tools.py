@@ -690,3 +690,32 @@ def test_reschedule_verification_formats_same_slot_and_canceled_rejected(temp_db
     # Case-insensitive email verifies ref2
     r_email_upper = reschedule_appointment(ref2, "CUSTOMER@EXAMPLE.COM", date1, "18:00", db_path=temp_db)
     assert r_email_upper["success"] is True
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("11:00", "11:00 AM \u2013 12:00 PM PKT"),
+        ("12:00", "12:00 PM \u2013 1:00 PM PKT"),
+        ("13:00", "1:00 PM \u2013 2:00 PM PKT"),
+        ("20:00", "8:00 PM \u2013 9:00 PM PKT"),
+        ("", ""),
+        ("abc", "abc"),
+        ("25:00", "25:00"),
+    ],
+)
+def test_format_slot_range_cases(raw, expected):
+    """format_slot_range formats valid HH:MM as 'H:MM AM/PM \u2013 H:MM AM/PM PKT' and returns invalid strings unchanged."""
+    from app.tools import format_slot_range
+
+    assert format_slot_range(raw) == expected
+
+
+def test_format_slot_range_uses_slot_minutes_constant(monkeypatch):
+    """Changing SLOT_MINUTES dynamically changes the end time in format_slot_range."""
+    import app.tools as tools_mod
+
+    monkeypatch.setattr(tools_mod, "SLOT_MINUTES", 45)
+    assert tools_mod.format_slot_range("12:00") == "12:00 PM \u2013 12:45 PM PKT"
+    monkeypatch.setattr(tools_mod, "SLOT_MINUTES", 30)
+    assert tools_mod.format_slot_range("13:00") == "1:00 PM \u2013 1:30 PM PKT"

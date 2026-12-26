@@ -264,6 +264,12 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.slot-picker-controls {
+  display: flex;
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
@@ -288,64 +294,192 @@ body {
 
 .btn-check-slots {
   padding: 8px 16px;
-  background: var(--orange);
-  color: #fff;
+  background: #F97316;
+  color: #1E293B;
   border: none;
   border-radius: 10px;
   font-size: 13px;
-  font-weight: 500;
+  font-weight: 600;
   font-family: var(--font-stack);
   cursor: pointer;
   transition: background 0.18s;
 }
 
-.btn-check-slots:hover { background: var(--orange-dark); }
+.btn-check-slots:hover { background: #FB923C; }
 .btn-check-slots:focus-visible {
-  outline: 2px solid var(--orange-dark);
+  outline: 2px solid #C2410C;
   outline-offset: 2px;
 }
 
-.slot-chips {
+.slot-picker-meta-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.slot-summary-text {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.slot-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.slot-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.slot-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+.slot-dot.available {
+  background: #FFFFFF;
+  border: 1.5px solid #F97316;
+}
+
+.slot-dot.booked {
+  background: #F1F5F9;
+  border: 1.5px dashed #CBD5E1;
+}
+
+.slot-dot.selected {
+  background: #FFEDD5;
+  border: 1.5px solid #C2410C;
+}
+
+.slot-chips {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
   width: 100%;
 }
 
 .slot-chip {
-  padding: 5px 13px;
-  border-radius: 20px;
-  border: 1px solid var(--border);
-  background: var(--card);
-  color: var(--orange-dark);
-  font-size: 12px;
-  font-weight: 500;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 6px;
+  border-radius: 10px;
+  border: 1.5px solid #F97316;
+  background: #FFFFFF;
+  color: #C2410C;
   font-family: var(--font-stack);
+  line-height: 1.2;
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
 }
 
-.slot-chip:hover {
-  background: var(--peach);
-  border-color: var(--orange);
+.slot-chip-start {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.slot-chip-end {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #9A3412;
+}
+
+.slot-chip:hover:not(:disabled) {
+  background: #FFEDD5;
+  border-color: #F97316;
 }
 
 .slot-chip:focus-visible {
-  outline: 2px solid var(--orange);
+  outline: 2px solid #F97316;
   outline-offset: 2px;
 }
 
+.slot-chip.selected {
+  background: #FFEDD5;
+  border-color: #C2410C;
+  color: #9A3412;
+}
+
 .slot-chip.unavailable {
-  color: var(--muted);
+  border: 1.5px dashed #CBD5E1;
+  background: #F1F5F9;
+  color: #475569;
   cursor: not-allowed;
-  opacity: 0.5;
-  pointer-events: none;
+  filter: none;
+}
+
+.slot-chip.unavailable .slot-chip-start {
+  text-decoration: line-through;
+}
+
+.slot-chip.unavailable .slot-chip-end {
+  color: #64748B;
+}
+
+.slot-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.slot-selected-text {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.btn-book-selected-slot {
+  padding: 8px 16px;
+  background: #F97316;
+  color: #1E293B;
+  border: none;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--font-stack);
+  cursor: pointer;
+  transition: background 0.16s, opacity 0.16s;
+}
+
+.btn-book-selected-slot:hover:not(:disabled) {
+  background: #FB923C;
+}
+
+.btn-book-selected-slot:focus-visible {
+  outline: 2px solid #C2410C;
+  outline-offset: 2px;
+}
+
+.btn-book-selected-slot:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .slot-info-text {
   font-size: 12px;
   color: var(--muted);
-  width: 100%;
+}
+
+@media (max-width: 480px) {
+  .slot-chips {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 /* ===== HERO WELCOME CARD ===== */
@@ -435,6 +569,196 @@ body {
 
 .message-wrapper.user      { align-self: flex-end;   flex-direction: row-reverse; }
 .message-wrapper.assistant { align-self: flex-start; }
+
+.message-content-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* Inline "CHOOSE A SERVICE" card directly under assistant bubble */
+.inline-service-card {
+  background: var(--bg-soft, #FFF9F3);
+  border: 1px solid var(--border, #F3E4D4);
+  border-radius: 14px;
+  padding: 12px 14px;
+  max-width: 100%;
+  box-shadow: 0 2px 8px rgba(249, 115, 22, 0.06);
+}
+
+.inline-service-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--orange-dark, #C2410C);
+  margin-bottom: 8px;
+}
+
+.inline-service-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.inline-service-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 7px 14px;
+  border-radius: 9999px;
+  border: 1.5px solid #F97316;
+  background: #FFFFFF;
+  color: #C2410C;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--font-stack);
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background 0.16s, border-color 0.16s, transform 0.1s;
+}
+
+.inline-service-chip:hover:not(:disabled) {
+  background: #FFEDD5;
+  color: #C2410C;
+}
+
+.inline-service-chip:focus-visible {
+  outline: 2px solid #F97316;
+  outline-offset: 2px;
+}
+
+.inline-service-chip.selected {
+  background: #FFEDD5;
+  border-color: #C2410C;
+  color: #9A3412;
+  font-weight: 700;
+}
+
+.inline-service-chip:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.inline-service-helper {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--muted, #64748B);
+}
+
+/* Inline Time Slot Choice Card */
+.inline-time-card {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: #FFFBF5;
+  border: 1px solid #FDBA74;
+  max-width: 100%;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+.inline-time-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.inline-time-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--orange-dark, #C2410C);
+}
+
+.inline-time-meta {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748B;
+}
+
+.inline-time-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.inline-time-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 6px;
+  border-radius: 10px;
+  border: 1.5px solid #F97316;
+  background: #FFFFFF;
+  color: #C2410C;
+  font-family: var(--font-stack);
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background 0.16s, border-color 0.16s, transform 0.1s;
+}
+
+.inline-time-start {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.inline-time-end {
+  font-size: 11px;
+  font-weight: 500;
+  color: #9A3412;
+}
+
+.inline-time-chip:hover:not(:disabled) {
+  background: #FFEDD5;
+  color: #C2410C;
+}
+
+.inline-time-chip:focus-visible {
+  outline: 2px solid #F97316;
+  outline-offset: 2px;
+}
+
+.inline-time-chip.selected {
+  background: #FFEDD5;
+  border-color: #C2410C;
+  color: #9A3412;
+}
+
+.inline-time-chip.unavailable {
+  border: 1.5px dashed #CBD5E1;
+  background: #F1F5F9;
+  color: #475569;
+  cursor: not-allowed;
+  filter: none;
+}
+
+.inline-time-chip.unavailable .inline-time-start {
+  text-decoration: line-through;
+}
+
+.inline-time-chip.unavailable .inline-time-end {
+  color: #64748B;
+}
+
+.inline-time-chip:disabled:not(.unavailable) {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.inline-time-helper {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--muted, #64748B);
+}
+
+@media (max-width: 480px) {
+  .inline-time-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
 
 @keyframes fadeUp {
   from { opacity: 0; transform: translateY(8px); }

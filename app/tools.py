@@ -36,32 +36,20 @@ from app.database import (
     get_utc_now,
 )
 from app.notifications import notify_async
-from app.validation import normalize_phone as strict_normalize_phone
+from app.validation import (
+    BUSINESS_END,
+    BUSINESS_START,
+    DAILY_SLOTS,
+    LAST_SLOT_START,
+    SERVICES,
+    SLOT_MINUTES,
+    normalize_phone as strict_normalize_phone,
+)
 
 # ==============================================================================
 # Domain Constants
 # ==============================================================================
-VALID_SERVICES = (
-    "Custom AI Solutions",
-    "RAG Systems",
-    "Agentic Workflows",
-    "Full-Stack Web Dev",
-    "Workflow Automation",
-)
-
-SLOT_MINUTES = 60
-BUSINESS_START = "11:00"
-LAST_SLOT_START = "20:00"
-BUSINESS_END = "21:00"
-
-# 10 daily 60-minute appointment slots from 11:00 to 20:00 (last slot ends at 21:00 / 9:00 PM PKT)
-DAILY_SLOTS: List[str] = [
-    f"{hour:02d}:00"
-    for hour in range(
-        int(BUSINESS_START.split(":")[0]),
-        int(LAST_SLOT_START.split(":")[0]) + 1,
-    )
-]
+VALID_SERVICES = SERVICES
 
 
 def format_time_12h(time_24h: str) -> str:
@@ -74,6 +62,34 @@ def format_time_12h(time_24h: str) -> str:
     suffix = "AM" if hour < 12 else "PM"
     h12 = hour % 12 or 12
     return f"{h12}:{minute:02d} {suffix}"
+
+
+def _minutes_to_12h(total_minutes: int) -> str:
+    """Convert minutes since midnight (mod 1440) to 12-hour AM/PM string without leading zero."""
+    wrapped = total_minutes % (24 * 60)
+    hour = wrapped // 60
+    minute = wrapped % 60
+    suffix = "AM" if hour < 12 else "PM"
+    h12 = hour % 12 or 12
+    return f"{h12}:{minute:02d} {suffix}"
+
+
+def format_slot_range(time_slot: str) -> str:
+    """
+    Format a 24-hour 'HH:MM' start time as a full slot range using SLOT_MINUTES:
+    e.g. '12:00' -> '12:00 PM \u2013 1:00 PM PKT'.
+    Returns the original input unchanged if invalid, empty, or not 'HH:MM'.
+    """
+    if not isinstance(time_slot, str) or not time_slot:
+        return time_slot if time_slot is not None else ""
+    clean = time_slot.strip()
+    if not re.fullmatch(r"\d{2}:\d{2}", clean):
+        return time_slot
+    start_min = _slot_to_minutes(clean)
+    if start_min is None:
+        return time_slot
+    end_min = start_min + SLOT_MINUTES
+    return f"{_minutes_to_12h(start_min)} \u2013 {_minutes_to_12h(end_min)} PKT"
 
 
 def _slot_to_minutes(time_str: str) -> Optional[int]:
@@ -316,6 +332,20 @@ def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None)
     weekday_name = date_val.strftime("%A")
     formatted_date = f"{weekday_name}, {clean_date}"
 
+    available_set = set(available_slots)
+    slot_picker = {
+        "date": clean_date,
+        "timezone": "PKT",
+        "slots": [
+            {
+                "start": s,
+                "display": format_slot_range(s),
+                "available": s in available_set,
+            }
+            for s in DAILY_SLOTS
+        ],
+    }
+
     return {
         "success": True,
         "message": f"Found {len(available_slots)} available slot(s) for {formatted_date}.",
@@ -324,9 +354,19 @@ def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None)
             "weekday": weekday_name,
             "formatted_date": formatted_date,
             "available_slots": available_slots,
+            "available_slots_display": [format_slot_range(s) for s in available_slots],
             "total_available": len(available_slots),
+            "slot_picker": slot_picker,
         },
     }
+
+
+def build_slot_picker(date_str: str) -> Optional[Dict[str, Any]]:
+    """Build the UI slot_picker payload using check_available_slots (no PII)."""
+    res = check_available_slots(date_str)
+    if not res.get("success"):
+        return None
+    return (res.get("data") or {}).get("slot_picker")
 
 
 def book_appointment(
@@ -388,7 +428,7 @@ def book_appointment(
             "success": False,
             "message": (
                 "Invalid phone number (exceeds 20 characters). Please provide a valid phone number "
-                "(for example, an 11-digit Pakistani number like 03001234567 or +923001234567)."
+                "(for example, an 11-digit Pakistani number like 03XXXXXXXXX or +923XXXXXXXXX)."
             ),
             "data": None,
         }
@@ -398,7 +438,7 @@ def book_appointment(
             "success": False,
             "message": (
                 "Please provide a valid phone number (for example, an 11-digit Pakistani number "
-                "like 03001234567 or +923001234567). For an international number, start with + "
+                "like 03XXXXXXXXX or +923XXXXXXXXX). For an international number, start with + "
                 "and the country code."
             ),
             "data": None,
@@ -495,9 +535,10 @@ def book_appointment(
             weekday_name = date_val.strftime("%A")
             formatted_date = f"{weekday_name}, {clean_date}"
 
+            slot_display = format_slot_range(row["time_slot"])
             result_payload = {
                 "success": True,
-                "message": f"Appointment successfully booked for {formatted_date} at {clean_slot} with reference {ref_code}.",
+                "message": f"Appointment successfully booked for {formatted_date} at {slot_display} with reference {ref_code}.",
                 "data": {
                     "id": row["id"],
                     "reference_code": ref_code,
@@ -509,6 +550,7 @@ def book_appointment(
                     "weekday": weekday_name,
                     "formatted_date": formatted_date,
                     "time_slot": row["time_slot"],
+                    "time_display": slot_display,
                     "status": row["status"],
                     "rescheduled_from": row["rescheduled_from"],
                     "created_at": row["created_at"],
@@ -600,6 +642,7 @@ def cancel_appointment(
                     "status": "canceled",
                     "date": row["date"],
                     "time_slot": row["time_slot"],
+                    "time_display": format_slot_range(row["time_slot"]),
                 },
             }
 
@@ -747,9 +790,10 @@ def reschedule_appointment(
             weekday_name = date_val.strftime("%A")
             formatted_date = f"{weekday_name}, {clean_new_date}"
 
+            new_slot_display = format_slot_range(new_row["time_slot"])
             result_payload = {
                 "success": True,
-                "message": f"Appointment successfully rescheduled to {formatted_date} at {clean_new_slot}. New reference code: {new_ref}.",
+                "message": f"Appointment successfully rescheduled to {formatted_date} at {new_slot_display}. New reference code: {new_ref}.",
                 "data": {
                     "previous_reference_code": clean_ref,
                     "new_reference_code": new_ref,
@@ -761,6 +805,7 @@ def reschedule_appointment(
                     "weekday": weekday_name,
                     "formatted_date": formatted_date,
                     "time_slot": new_row["time_slot"],
+                    "time_display": new_slot_display,
                     "status": new_row["status"],
                     "rescheduled_from": clean_ref,
                     "created_at": new_row["created_at"],

@@ -321,12 +321,23 @@ async def chat_endpoint(
         )
 
     # 4. Agent Execution in Threadpool
-    result: Dict[str, Any] = await run_in_threadpool(
-        agent.handle_message,
-        session_id,
-        request_data.message,
-        "text",
-    )
+    if request_data.action:
+        result: Dict[str, Any] = await run_in_threadpool(
+            agent.handle_message,
+            session_id,
+            request_data.message,
+            "text",
+            request_data.action,
+            request_data.date,
+            request_data.time_slot,
+        )
+    else:
+        result = await run_in_threadpool(
+            agent.handle_message,
+            session_id,
+            request_data.message,
+            "text",
+        )
 
     # 5. Verification Lockout Tracking Hook
     handle_verification_outcome(session_id, client_ip, result.get("reply", ""))
@@ -339,6 +350,9 @@ async def chat_endpoint(
         reply=result["reply"],
         escalated=result["escalated"],
         booking=booking_payload,
+        ui_hint=result.get("ui_hint"),
+        options=result.get("options"),
+        slot_picker=result.get("slot_picker"),
     )
 
 
@@ -596,6 +610,9 @@ async def voice_chat_endpoint(
         "escalated": result.get("escalated", False),
         "tool_calls": result.get("tool_calls", []),
         "booking": result.get("booking"),
+        "ui_hint": result.get("ui_hint"),
+        "options": result.get("options"),
+        "slot_picker": result.get("slot_picker"),
         "stt_ms": stt_ms,
         "llm_ms": llm_ms,
         "tts_ms": tts_ms,

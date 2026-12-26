@@ -37,6 +37,14 @@ document.addEventListener("DOMContentLoaded", () => {
   const slotDateInput = document.getElementById("slotDateInput");
   const slotCheckBtn = document.getElementById("slotCheckBtn");
   const slotChips = document.getElementById("slotChips");
+  const slotMetaRow = document.getElementById("slotMetaRow");
+  const slotSummaryText = document.getElementById("slotSummaryText");
+  const slotActionRow = document.getElementById("slotActionRow");
+  const slotSelectedText = document.getElementById("slotSelectedText");
+  const slotBookBtn = document.getElementById("slotBookBtn");
+  let selectedCheckSlot = null;
+  let selectedCheckDate = null;
+  let isBookingHandoff = false;
 
   // =========================================================================
   // Session storage
@@ -127,18 +135,33 @@ document.addEventListener("DOMContentLoaded", () => {
     return av;
   }
 
+  function disableOlderChoiceCards() {
+    if (!chatMessages) return;
+    chatMessages.querySelectorAll(".inline-service-card, .inline-time-card").forEach((card) => {
+      card.dataset.locked = "1";
+      card.querySelectorAll("button.inline-service-chip, button.inline-time-chip").forEach((btn) => {
+        btn.disabled = true;
+      });
+    });
+  }
+
   /**
    * Safely append a text message bubble.
    * CRITICAL XSS DEFENSE: uses textContent for ALL user/model/API text.
-   * Returns the bubble div so caller can append extra elements.
+   * Returns { bubble, contentCol } so caller can append extra elements directly under the bubble.
    */
   function appendMessage(sender, text) {
+    disableOlderChoiceCards();
+
     const wrapper = document.createElement("div");
     wrapper.className = `message-wrapper ${sender}`;
 
     if (sender === "assistant") {
       wrapper.appendChild(makeAssistantAvatar());
     }
+
+    const contentCol = document.createElement("div");
+    contentCol.className = "message-content-col";
 
     const bubble = document.createElement("div");
     bubble.className = "message-bubble";
@@ -153,11 +176,153 @@ document.addEventListener("DOMContentLoaded", () => {
 
     bubble.appendChild(textEl);
     bubble.appendChild(timeEl);
-    wrapper.appendChild(bubble);
+    contentCol.appendChild(bubble);
+    wrapper.appendChild(contentCol);
     chatMessages.appendChild(wrapper);
 
     scrollToBottom();
-    return bubble;
+    return { bubble, contentCol };
+  }
+
+  /**
+   * Render inline clickable service chips directly under an assistant bubble
+   * when driven by backend `ui_hint === "service_choice"`.
+   * XSS-safe: textContent only.
+   */
+  function appendServiceChoiceCard(contentCol, options) {
+    if (!contentCol || !Array.isArray(options) || options.length === 0) return;
+
+    const card = document.createElement("div");
+    card.className = "inline-service-card";
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-label", "Choose a service");
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "inline-service-title";
+    titleEl.textContent = "CHOOSE A SERVICE";
+    card.appendChild(titleEl);
+
+    const chipsWrap = document.createElement("div");
+    chipsWrap.className = "inline-service-chips";
+
+    options.forEach((serviceName) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "inline-service-chip";
+      chip.textContent = String(serviceName); // textContent — XSS safe
+      chip.setAttribute("aria-label", `Select ${String(serviceName)}`);
+
+      chip.addEventListener("click", async () => {
+        if (chip.disabled || card.dataset.locked === "1") return;
+        card.dataset.locked = "1";
+        chip.classList.add("selected");
+        card.querySelectorAll("button.inline-service-chip").forEach((btn) => {
+          btn.disabled = true;
+        });
+        await sendMessage(String(serviceName));
+      });
+
+      chipsWrap.appendChild(chip);
+    });
+
+    card.appendChild(chipsWrap);
+
+    const helperEl = document.createElement("div");
+    helperEl.className = "inline-service-helper";
+    helperEl.textContent = "Tap a service, or type it below.";
+    card.appendChild(helperEl);
+
+    contentCol.appendChild(card);
+    scrollToBottom();
+  }
+
+  /**
+   * Render inline clickable time slot chips directly under an assistant bubble
+   * when driven by backend `ui_hint === "time_choice"`.
+   * XSS-safe: textContent only, no JS time formatting.
+   */
+  function appendTimeChoiceCard(contentCol, slotPickerData) {
+    if (!contentCol || !slotPickerData || !Array.isArray(slotPickerData.slots) || slotPickerData.slots.length === 0) {
+      return;
+    }
+
+    const card = document.createElement("div");
+    card.className = "inline-time-card";
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-label", "Choose a time slot");
+
+    const headerEl = document.createElement("div");
+    headerEl.className = "inline-time-header";
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "inline-time-title";
+    titleEl.textContent = "CHOOSE A TIME SLOT";
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "inline-time-meta";
+    const datePart = slotPickerData.date ? String(slotPickerData.date) : "";
+    const tzPart = slotPickerData.timezone ? String(slotPickerData.timezone) : "PKT";
+    metaEl.textContent = datePart ? `${datePart} · ${tzPart}` : tzPart;
+
+    headerEl.appendChild(titleEl);
+    headerEl.appendChild(metaEl);
+    card.appendChild(headerEl);
+
+    const gridEl = document.createElement("div");
+    gridEl.className = "inline-time-grid";
+
+    slotPickerData.slots.forEach((slot) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "inline-time-chip";
+
+      const displayStr = String(slot.display || slot.start || "");
+      const cleanDisp = displayStr.replace(/\s*PKT\s*$/i, "").trim();
+      const parts = cleanDisp.split(/\s*[–-]\s*/);
+      const startText = parts[0] || String(slot.start || "");
+      const endText = parts[1] ? `to ${parts[1]}` : "";
+
+      const startSpan = document.createElement("span");
+      startSpan.className = "inline-time-start";
+      startSpan.textContent = startText;
+      chip.appendChild(startSpan);
+
+      if (endText) {
+        const endSpan = document.createElement("span");
+        endSpan.className = "inline-time-end";
+        endSpan.textContent = endText;
+        chip.appendChild(endSpan);
+      }
+
+      if (!slot.available) {
+        chip.disabled = true;
+        chip.classList.add("unavailable");
+        chip.setAttribute("aria-label", `${displayStr}, already booked`);
+      } else {
+        chip.setAttribute("aria-label", `Select ${displayStr}`);
+        chip.addEventListener("click", async () => {
+          if (chip.disabled || card.dataset.locked === "1") return;
+          card.dataset.locked = "1";
+          chip.classList.add("selected");
+          card.querySelectorAll("button.inline-time-chip").forEach((btn) => {
+            btn.disabled = true;
+          });
+          await sendMessage(String(slot.start || ""), displayStr);
+        });
+      }
+
+      gridEl.appendChild(chip);
+    });
+
+    card.appendChild(gridEl);
+
+    const helperEl = document.createElement("div");
+    helperEl.className = "inline-time-helper";
+    helperEl.textContent = "Tap a slot, or type a time below. Greyed slots are already booked.";
+    card.appendChild(helperEl);
+
+    contentCol.appendChild(card);
+    scrollToBottom();
   }
 
   /**
@@ -249,7 +414,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (booking.service_type) card.appendChild(createRow("Service", booking.service_type));
     if (booking.date) card.appendChild(createRow("Date", booking.date));
-    if (booking.time_slot) card.appendChild(createRow("Time", booking.time_slot));
+    const timeDisplay = booking.time_display || booking.time_slot;
+    if (timeDisplay) card.appendChild(createRow("Time", timeDisplay));
     if (booking.rescheduled_from) card.appendChild(createRow("Rescheduled From", booking.rescheduled_from));
 
     chatMessages.appendChild(card);
@@ -288,16 +454,16 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================================
   // Send a text message through /chat
   // =========================================================================
-  async function sendMessage(text) {
+  async function sendMessage(text, displayText, extraPayload) {
     if (!text) return;
 
     hideHero();
-    appendMessage("user", text);
+    appendMessage("user", displayText || text);
     setInputsLocked(true);
     showTyping(true);
 
     try {
-      const payload = { message: text };
+      const payload = Object.assign({ message: text }, extraPayload || {});
       if (sessionId) payload.session_id = sessionId;
 
       const response = await fetch("/chat", {
@@ -320,7 +486,12 @@ document.addEventListener("DOMContentLoaded", () => {
         sessionStorage.setItem(SESSION_KEY, sessionId);
       }
 
-      appendMessage("assistant", data.reply || "");
+      const { contentCol } = appendMessage("assistant", data.reply || "");
+      if (data.ui_hint === "service_choice" && Array.isArray(data.options) && data.options.length > 0) {
+        appendServiceChoiceCard(contentCol, data.options);
+      } else if (data.ui_hint === "time_choice" && data.slot_picker && Array.isArray(data.slot_picker.slots)) {
+        appendTimeChoiceCard(contentCol, data.slot_picker);
+      }
       if (data.booking) appendBookingCard(data.booking);
       escalationBanner.style.display = data.escalated ? "flex" : "none";
 
@@ -423,6 +594,13 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================================
   // Slot picker — fetch /slots/{date} and render chips
   // =========================================================================
+  function resetSlotSelection() {
+    selectedCheckSlot = null;
+    selectedCheckDate = null;
+    if (slotSelectedText) slotSelectedText.textContent = "Select an available slot above.";
+    if (slotBookBtn) slotBookBtn.disabled = true;
+  }
+
   function resolveSlotsResponse(responseOk, payload) {
     if (!responseOk || !payload || payload.success !== true) {
       return {
@@ -433,6 +611,18 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const dataObj = payload.data || {};
+    if (dataObj.slot_picker && Array.isArray(dataObj.slot_picker.slots)) {
+      return {
+        status: dataObj.slot_picker.slots.length === 0 ? "empty" : "ok",
+        slots: dataObj.slot_picker.slots.map((s) => ({
+          start: String(s.start || ""),
+          display: String(s.display || s.start || ""),
+          available: Boolean(s.available),
+        })),
+        timezone: String(dataObj.slot_picker.timezone || "PKT"),
+      };
+    }
+
     const rawSlots = Array.isArray(dataObj.available_slots)
       ? dataObj.available_slots
       : Array.isArray(dataObj.slots)
@@ -442,21 +632,28 @@ document.addEventListener("DOMContentLoaded", () => {
     const normalized = rawSlots
       .map((item) =>
         typeof item === "string"
-          ? { time: item, available: true }
-          : { time: item && item.time ? String(item.time) : "", available: Boolean(item && item.available) }
+          ? { start: item, display: formatTo12h(item), available: true }
+          : {
+              start: item && (item.start || item.time) ? String(item.start || item.time) : "",
+              display: item && item.display ? String(item.display) : formatTo12h(item && item.time),
+              available: Boolean(item && item.available),
+            }
       )
-      .filter((item) => item.time);
+      .filter((item) => item.start);
 
     if (normalized.length === 0) {
-      return { status: "empty", slots: [] };
+      return { status: "empty", slots: [], timezone: "PKT" };
     }
 
-    return { status: "ok", slots: normalized };
+    return { status: "ok", slots: normalized, timezone: "PKT" };
   }
 
   slotCheckBtn.addEventListener("click", async () => {
     const dateStr = slotDateInput.value;
-    slotChips.innerHTML = "";
+    slotChips.textContent = "";
+    resetSlotSelection();
+    if (slotMetaRow) slotMetaRow.style.display = "none";
+    if (slotActionRow) slotActionRow.style.display = "none";
 
     if (!dateStr) {
       const msg = document.createElement("span");
@@ -478,7 +675,7 @@ document.addEventListener("DOMContentLoaded", () => {
         d = await r.json();
       } catch (_) { }
 
-      slotChips.innerHTML = ""; // clear loading msg
+      slotChips.textContent = ""; // clear loading msg
 
       const resolved = resolveSlotsResponse(r.ok, d);
 
@@ -500,6 +697,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const slots = resolved.slots;
       const availableCount = slots.filter((s) => s.available).length;
+      if (slotMetaRow && slotSummaryText) {
+        slotSummaryText.textContent = `${availableCount} of ${slots.length} slots open · ${resolved.timezone || "PKT"}`;
+        slotMetaRow.style.display = "flex";
+      }
+      if (slotActionRow) slotActionRow.style.display = "flex";
+
       if (availableCount === 0) {
         const none = document.createElement("span");
         none.className = "slot-info-text";
@@ -508,46 +711,88 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
 
-      // Render a chip per slot
+      selectedCheckDate = dateStr;
+
+      // Render a chip per slot using server display strings (no JS time formatter)
       slots.forEach((slot) => {
-        const formatted = formatTo12h(slot.time);
         const chip = document.createElement("button");
         chip.type = "button";
         chip.setAttribute("role", "listitem");
 
+        const displayStr = String(slot.display || slot.start || "");
+        const cleanDisp = displayStr.replace(/\s*PKT\s*$/i, "").trim();
+        const parts = cleanDisp.split(/\s*[–-]\s*/);
+        const startText = parts[0] || String(slot.start || "");
+        const endText = parts[1] ? `to ${parts[1]}` : "";
+
+        const startSpan = document.createElement("span");
+        startSpan.className = "slot-chip-start";
+        startSpan.textContent = startText;
+        chip.appendChild(startSpan);
+
+        if (endText) {
+          const endSpan = document.createElement("span");
+          endSpan.className = "slot-chip-end";
+          endSpan.textContent = endText;
+          chip.appendChild(endSpan);
+        }
+
         if (slot.available) {
           chip.className = "slot-chip";
-          chip.setAttribute("aria-label", `Book the ${formatted} slot`);
-          chip.textContent = formatted; // textContent — XSS safe
+          chip.setAttribute("aria-pressed", "false");
+          chip.setAttribute("aria-label", `Select ${displayStr}`);
           chip.addEventListener("click", () => {
-            // Send through normal /chat flow
-            const msg = `I'd like the ${formatted} slot on ${dateStr}`;
-            messageInput.value = "";
-            // Hide slot picker
-            slotPicker.style.display = "none";
-            qaSlots.classList.remove("active");
-            qaSlots.setAttribute("aria-expanded", "false");
-            sendMessage(msg);
+            slotChips.querySelectorAll("button.slot-chip").forEach((btn) => {
+              btn.classList.remove("selected");
+              if (!btn.disabled) btn.setAttribute("aria-pressed", "false");
+            });
+            chip.classList.add("selected");
+            chip.setAttribute("aria-pressed", "true");
+            selectedCheckSlot = slot;
+            if (slotSelectedText) slotSelectedText.textContent = `Selected: ${displayStr}`;
+            if (slotBookBtn) slotBookBtn.disabled = false;
           });
         } else {
           chip.className = "slot-chip unavailable";
           chip.disabled = true;
           chip.setAttribute("aria-disabled", "true");
-          chip.setAttribute("aria-label", `${formatted} — unavailable`);
-          chip.textContent = formatted; // textContent — XSS safe
+          chip.setAttribute("aria-label", `${displayStr}, already booked`);
         }
 
         slotChips.appendChild(chip);
       });
 
     } catch (_) {
-      slotChips.innerHTML = "";
+      slotChips.textContent = "";
       const err = document.createElement("span");
       err.className = "slot-info-text";
       err.textContent = "Network error. Could not load slots.";
       slotChips.appendChild(err);
     }
   });
+
+  if (slotBookBtn) {
+    slotBookBtn.addEventListener("click", async () => {
+      if (isBookingHandoff || slotBookBtn.disabled || !selectedCheckSlot || !selectedCheckDate) return;
+      isBookingHandoff = true;
+      slotBookBtn.disabled = true;
+      const chosenSlot = selectedCheckSlot;
+      const chosenDate = selectedCheckDate;
+      try {
+        slotPicker.style.display = "none";
+        qaSlots.classList.remove("active");
+        qaSlots.setAttribute("aria-expanded", "false");
+        const label = `${chosenSlot.display} on ${chosenDate}`;
+        await sendMessage(`Book ${label}`, label, {
+          action: "book_slot",
+          date: chosenDate,
+          time_slot: chosenSlot.start,
+        });
+      } finally {
+        isBookingHandoff = false;
+      }
+    });
+  }
 
   // =========================================================================
   // Voice Recording Pipeline
@@ -689,7 +934,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // Show assistant reply + optional replay button
       const replyText = data.reply || "";
-      const bubble = appendMessage("assistant", replyText);
+      const { bubble, contentCol } = appendMessage("assistant", replyText);
+      if (data.ui_hint === "service_choice" && Array.isArray(data.options) && data.options.length > 0) {
+        appendServiceChoiceCard(contentCol, data.options);
+      } else if (data.ui_hint === "time_choice" && data.slot_picker && Array.isArray(data.slot_picker.slots)) {
+        appendTimeChoiceCard(contentCol, data.slot_picker);
+      }
 
       if (data.audio_base64) {
         playBase64Audio(data.audio_base64, data.audio_mime || "audio/mpeg");

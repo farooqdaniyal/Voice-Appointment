@@ -78,12 +78,26 @@
 
       <!-- Slot picker panel (hidden by default) -->
       <div class="slot-picker" id="slotPicker" style="display:none;" aria-label="Slot date picker">
-        <input type="date" id="slotDateInput" aria-label="Select date to check available slots">
-        <button type="button" id="slotCheckBtn" class="btn-check-slots" aria-label="Find available slots">
-          Find Slots
-        </button>
-        <span class="slot-info-text" id="slotHoursHelper">Hours: 11:00 AM to 9:00 PM PKT (1-hour slots)</span>
+        <div class="slot-picker-controls">
+          <input type="date" id="slotDateInput" aria-label="Select date to check available slots">
+          <button type="button" id="slotCheckBtn" class="btn-check-slots" aria-label="Find available slots">
+            Find Slots
+          </button>
+          <span class="slot-info-text" id="slotHoursHelper">Hours: 11:00 AM to 9:00 PM PKT (1-hour slots)</span>
+        </div>
+        <div class="slot-picker-meta-row" id="slotMetaRow" style="display:none;">
+          <span class="slot-summary-text" id="slotSummaryText"></span>
+          <div class="slot-legend" aria-label="Slot status legend">
+            <span class="slot-legend-item"><span class="slot-dot available"></span>Available</span>
+            <span class="slot-legend-item"><span class="slot-dot booked"></span>Booked</span>
+            <span class="slot-legend-item"><span class="slot-dot selected"></span>Selected</span>
+          </div>
+        </div>
         <div class="slot-chips" id="slotChips" role="list" aria-label="Available time slots"></div>
+        <div class="slot-action-row" id="slotActionRow" style="display:none;">
+          <span class="slot-selected-text" id="slotSelectedText">Select an available slot above.</span>
+          <button type="button" id="slotBookBtn" class="btn-book-selected-slot" disabled>Book this slot</button>
+        </div>
       </div>
     </header>
 

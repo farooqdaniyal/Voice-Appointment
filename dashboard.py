@@ -9,6 +9,7 @@ import html
 import json
 import os
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from dotenv import load_dotenv
 
 from app.agent import SESSION_IDLE_TTL_SECONDS, SESSION_MAX_MESSAGES
 from app.analytics import (
+    appointments_to_masked_csv,
     check_db_connected,
     get_active_bookings_per_day,
     get_blocked_attacks_count,
@@ -29,20 +31,36 @@ from app.analytics import (
     get_channel_breakdown,
     get_escalation_count,
     get_filtered_appointments,
+    get_filtered_call_logs,
+    get_filtered_security_events,
     get_kpis,
     get_recent_call_logs,
     get_recent_security_events,
+    get_security_summary_counts,
     get_total_appointments,
 )
-from app.security import rate_limiter, verification_lockout
+from app.security import (
+    ADMIN_LOGIN_LOCKOUT_SECONDS as LOGIN_LOCKOUT_SECONDS,
+    ADMIN_LOGIN_MAX_ATTEMPTS as LOGIN_MAX_ATTEMPTS,
+    get_admin_login_lockout_remaining as _get_login_lockout_remaining,
+    rate_limiter,
+    record_admin_login_failure as _record_login_failure,
+    reset_admin_login_lockout as _reset_login_lockout,
+    verification_lockout,
+)
+from app.tools import (
+    BUSINESS_END,
+    BUSINESS_START,
+    SLOT_MINUTES,
+    VALID_SERVICES,
+    format_time_12h,
+)
 from app.voice import MAX_AUDIO_BYTES
 
 # Load environment configuration
 load_dotenv()
 
-# Login brute-force policy constants
-LOGIN_MAX_ATTEMPTS = 5
-LOGIN_LOCKOUT_SECONDS = 60.0
+# Login brute-force policy constants imported from app.security (shared across F5 reloads)
 
 # Insecure placeholder passwords and emails that must be rejected
 DISALLOWED_ADMIN_PASSWORDS = {
@@ -1042,13 +1060,14 @@ def _apply_login_css() -> None:
 
 
 def render_login_gate(configured_admin_email: str, configured_admin_pw: str) -> None:
-    """Authentication Gate with Email + Password and Brute-Force Rate Limiting."""
+    """
+    Authentication Gate with Email + Password and Brute-Force Rate Limiting.
+    Note: A normal browser reload (F5) starts a new Streamlit session; login state
+    is intentionally kept in st.session_state and not persisted across reloads,
+    while failed-attempt lockout is enforced at module scope so reloads cannot bypass it.
+    """
     if "authenticated" not in st.session_state:
         st.session_state["authenticated"] = False
-    if "failed_login_attempts" not in st.session_state:
-        st.session_state["failed_login_attempts"] = 0
-    if "lockout_until" not in st.session_state:
-        st.session_state["lockout_until"] = 0.0
 
     if st.session_state["authenticated"]:
         return
@@ -1134,11 +1153,9 @@ def render_login_gate(configured_admin_email: str, configured_admin_pw: str) -> 
         )
 
     with col_right:
-        # Brute-force lockout check
-        now = time.time()
-        lockout_expiry = float(st.session_state.get("lockout_until", 0.0))
-        if now < lockout_expiry:
-            remaining_sec = int(lockout_expiry - now)
+        # Brute-force lockout check (module-level, survives session reloads)
+        remaining_sec = _get_login_lockout_remaining()
+        if remaining_sec > 0:
             st.error(
                 f"**Access Locked:** Too many failed login attempts in this session. "
                 f"Please wait {remaining_sec} seconds before trying again."
@@ -1202,17 +1219,12 @@ def render_login_gate(configured_admin_email: str, configured_admin_pw: str) -> 
 
                 if norm_email and norm_pw and email_ok and pw_ok:
                     st.session_state["authenticated"] = True
-                    st.session_state["failed_login_attempts"] = 0
-                    st.session_state["lockout_until"] = 0.0
+                    _reset_login_lockout()
                     st.rerun()
                 else:
                     time.sleep(0.5)
-                    attempts = int(st.session_state.get("failed_login_attempts", 0)) + 1
-                    st.session_state["failed_login_attempts"] = attempts
-
-                    if attempts >= LOGIN_MAX_ATTEMPTS:
-                        st.session_state["lockout_until"] = time.time() + LOGIN_LOCKOUT_SECONDS
-                        st.session_state["failed_login_attempts"] = 0
+                    newly_locked = _record_login_failure()
+                    if newly_locked:
                         st.error(
                             f"Too many failed attempts. Login form is locked for {int(LOGIN_LOCKOUT_SECONDS)} seconds."
                         )
@@ -1259,6 +1271,7 @@ def _render_sidebar(db_path: str) -> str:
         "Navigation",
         options=NAV_OPTIONS,
         index=0,
+        key="nav_page",
         label_visibility="collapsed",
     )
 
@@ -1282,7 +1295,11 @@ def _render_sidebar(db_path: str) -> str:
         unsafe_allow_html=True,
     )
 
-    if st.sidebar.button("Logout", use_container_width=True):
+    if st.sidebar.button("Refresh Data", key="refresh_data", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+    if st.sidebar.button("Logout", key="logout_btn", use_container_width=True):
         st.session_state.clear()
         st.rerun()
 
@@ -1333,7 +1350,13 @@ def _render_top_header(db_path: str, page: str) -> None:
         unsafe_allow_html=True,
     )
 
-    st.title(page)
+    h_title_col, h_refresh_col = st.columns([6, 1])
+    with h_title_col:
+        st.title(page)
+    with h_refresh_col:
+        if st.button("Refresh", key="refresh_header", use_container_width=True):
+            st.cache_data.clear()
+            st.rerun()
 
 
 # =============================================================================
@@ -1846,14 +1869,6 @@ def render_page_overview(db_path: str) -> None:
     with card_right:
         _render_ai_activity_card(recent_calls, recent_sec)
 
-    # Overview -> Recent Appointments SaaS Table
-    _render_appointments_saas_table(
-        recent_apts,
-        title="Recent Appointments",
-        subtitle="Latest 5 bookings · Masked PII · PKT",
-        empty_message="No appointments yet.",
-    )
-
     # Overview-only Audit Data View (SaaS HTML tables + collapsed st.dataframe for test/export compatibility)
     with st.expander("Audit Data View (Masked Telemetry)", expanded=False):
         _render_appointments_saas_table(
@@ -1889,24 +1904,48 @@ def render_page_overview(db_path: str) -> None:
 # Page 2 — Appointments
 # =============================================================================
 def render_page_appointments(db_path: str) -> None:
-    st.caption("Filter, inspect, and track client appointments with automatic PII masking.")
+    st.caption("Filter, inspect, and export client appointments with strictly masked PII.")
 
     with st.container(border=True):
-        col_filter_status, col_filter_date = st.columns([1, 2])
+        col_search, col_status, col_svc, col_date, col_sort = st.columns([1.4, 1, 1.2, 1.4, 1.2])
 
-        with col_filter_status:
-            status_filter = st.selectbox(
-                "Status Filter",
-                options=["all", "booked", "canceled", "moved"],
-                index=0,
-                help="Select 'moved' to inspect rescheduled appointments.",
+        with col_search:
+            search_query = st.text_input(
+                "Search",
+                placeholder="Reference or customer...",
+                key="apt_search",
             )
 
-        with col_filter_date:
+        with col_status:
+            status_label = st.selectbox(
+                "Status",
+                options=["All", "Booked", "Canceled"],
+                index=0,
+                key="apt_status",
+            )
+
+        with col_svc:
+            service_filter = st.selectbox(
+                "Service",
+                options=["All"] + list(VALID_SERVICES),
+                index=0,
+                key="apt_service",
+            )
+
+        with col_date:
             date_range = st.date_input(
-                "Date Range Filter",
+                "Date Range",
                 value=[],
                 help="Filter by appointment date range.",
+                key="apt_dates",
+            )
+
+        with col_sort:
+            sort_label = st.selectbox(
+                "Sort By",
+                options=["Newest Booked First", "Appointment Date"],
+                index=0,
+                key="apt_sort",
             )
 
     start_date_str: Optional[str] = None
@@ -1919,13 +1958,33 @@ def render_page_appointments(db_path: str) -> None:
             start_date_str = str(date_range[0])
             end_date_str = str(date_range[0])
 
+    sort_by = "booked_at_desc" if sort_label == "Newest Booked First" else "appointment_date_desc"
+
     appointments = get_filtered_appointments(
         db_path=db_path,
-        status=status_filter,
+        status=status_label.lower(),
         start_date=start_date_str,
         end_date=end_date_str,
+        search=search_query,
+        service=service_filter,
+        sort_by=sort_by,
         limit=200,
     )
+
+    booked_cnt = sum(1 for a in appointments if a.get("status") == "booked")
+    canceled_cnt = sum(1 for a in appointments if a.get("status") == "canceled")
+    k1, k2, k3, k4 = st.columns([1, 1, 1, 1.2])
+    k1.metric("Filtered Total", f"{len(appointments):,}")
+    k2.metric("Booked", f"{booked_cnt:,}")
+    k3.metric("Canceled", f"{canceled_cnt:,}")
+    with k4:
+        st.download_button(
+            label="Download Masked CSV",
+            data=appointments_to_masked_csv(appointments),
+            file_name="appointments_masked.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
 
     _render_appointments_saas_table(
         appointments,
@@ -1944,27 +2003,55 @@ def render_page_appointments(db_path: str) -> None:
 def render_page_conversations(db_path: str) -> None:
     st.caption("Inspect masked interaction transcripts, latency metrics, and human escalations.")
 
-    call_logs = get_recent_call_logs(db_path, limit=200)
+    with st.container(border=True):
+        c_sess, c_chan, c_stat = st.columns([1.6, 1, 1])
+        with c_sess:
+            sess_search = st.text_input(
+                "Session ID",
+                placeholder="Filter by partial session ID...",
+                key="conv_session_search",
+            )
+        with c_chan:
+            channel_filter = st.selectbox(
+                "Channel",
+                options=["All", "Text", "Voice"],
+                index=0,
+                key="conv_channel",
+            )
+        with c_stat:
+            conv_status = st.selectbox(
+                "Status",
+                options=["All", "Resolved", "Escalated"],
+                index=0,
+                key="conv_status",
+            )
+
+    call_logs = get_filtered_call_logs(
+        db_path,
+        session_search=sess_search,
+        channel=channel_filter.lower(),
+        status=conv_status.lower(),
+        limit=200,
+    )
 
     conv_cols: List[tuple[str, str]] = [
         ("id", "ID"),
-        ("session_id", "Session"),
+        ("session_id_short", "Session"),
         ("interaction_type", "Channel"),
-        ("summary", "Summary"),
+        ("transcript", "Transcript (PII Masked)"),
         ("escalated", "Status"),
-        ("escalation_reason", "Escalation Reason"),
         ("latency_ms", "Latency (ms)"),
         ("created_at", "Timestamp (PKT)"),
     ]
     render_saas_table(
         columns=conv_cols,
         rows=call_logs,
-        empty_message="No conversation interactions recorded yet.",
-        bold_keys={"id", "session_id"},
-        truncate_keys={"summary", "escalation_reason"},
+        empty_message="No conversation interactions recorded matching these filters.",
+        bold_keys={"id", "session_id_short"},
+        truncate_keys={"transcript"},
         badge_key="escalated",
         badge_map=_ESCALATED_BADGE_MAP,
-        title="Recent Conversations & Call Logs",
+        title="Conversations & Call Logs",
         subtitle=f"Showing {len(call_logs)} interaction(s) (latest 200)",
     )
 
@@ -1978,10 +2065,31 @@ def render_page_conversations(db_path: str) -> None:
 def render_page_security_logs(db_path: str) -> None:
     st.caption("Inspect masked security audit events and conversation activity traces.")
 
+    counts = get_security_summary_counts(db_path)
+    b1, b2, b3, b4, b5 = st.columns(5)
+    b1.metric("Security Events", f"{counts['total_events']:,}")
+    b2.metric("Prompt Injections", f"{counts['prompt_injection']:,}")
+    b3.metric("Rate Limited", f"{counts['rate_limited']:,}")
+    b4.metric("Auth & Lockouts", f"{counts['auth_failure'] + counts['verification_lockout']:,}")
+    b5.metric("Escalated Calls", f"{counts['escalated_calls']:,}")
+
     tab_sec, tab_calls = st.tabs(["Security Events", "Interaction Activity Logs"])
 
     with tab_sec:
-        sec_events = get_recent_security_events(db_path, limit=200)
+        ev_filter = st.selectbox(
+            "Event Type Filter",
+            options=[
+                "All",
+                "prompt_injection",
+                "rate_limited",
+                "verification_lockout",
+                "auth_failure",
+                "invalid_input",
+            ],
+            index=0,
+            key="sec_event_filter",
+        )
+        sec_events = get_filtered_security_events(db_path, event_type=ev_filter.lower(), limit=200)
         sec_cols: List[tuple[str, str]] = [
             ("id", "ID"),
             ("session_id", "Session"),
@@ -2021,10 +2129,10 @@ def render_page_security_logs(db_path: str) -> None:
                 st.info("No security events recorded yet.")
 
     with tab_calls:
-        call_logs = get_recent_call_logs(db_path, limit=200)
+        call_logs = get_filtered_call_logs(db_path, limit=200)
         act_cols: List[tuple[str, str]] = [
             ("id", "ID"),
-            ("session_id", "Session"),
+            ("session_id_short", "Session"),
             ("interaction_type", "Channel"),
             ("transcript", "Transcript (PII Masked)"),
             ("escalated", "Status"),
@@ -2035,7 +2143,7 @@ def render_page_security_logs(db_path: str) -> None:
             columns=act_cols,
             rows=call_logs,
             empty_message="No conversation interactions recorded yet.",
-            bold_keys={"id", "session_id"},
+            bold_keys={"id", "session_id_short"},
             truncate_keys={"transcript"},
             badge_key="escalated",
             badge_map=_ESCALATED_BADGE_MAP,
@@ -2114,11 +2222,13 @@ def render_page_settings(db_path: str) -> None:
             ],
         )
         _render_settings_card(
-            "Display & Timezone",
-            "Formatting",
+            "Display, Hours & Privacy",
+            "Booking & Formatting Constants",
             [
                 ("Display Timezone", "Asia/Karachi (PKT, UTC+5)"),
-                ("Time Format", "12-hour AM/PM"),
+                ("Business Hours", f"{format_time_12h(BUSINESS_START)} to {format_time_12h(BUSINESS_END)} PKT"),
+                ("Slot Length", f"{SLOT_MINUTES} minutes"),
+                ("PII Masking", "Enabled"),
                 ("Dashboard Refreshed", f"{pkt_date} {pkt_time}"),
             ],
         )
@@ -2141,7 +2251,8 @@ def render_page_settings(db_path: str) -> None:
             eval_rows,
         )
 
-    if st.button("Refresh Telemetry", use_container_width=True):
+    if st.button("Refresh Telemetry", key="refresh_telemetry", use_container_width=True):
+        st.cache_data.clear()
         st.rerun()
 
 

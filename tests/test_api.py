@@ -382,5 +382,572 @@ def test_frontend_slot_logic_distinguishes_populated_empty_and_error():
     assert 'resolved.status === "error"' in app_js
     assert 'resolved.status === "empty"' in app_js
     assert '"No slots available for this date."' in app_js
-    # Must convert slot times to 12h AM/PM chips
-    assert "formatTo12h(slot.time)" in app_js
+    # Must render server-provided display range (no JS time formatter)
+    assert "slot.display" in app_js
+
+
+# ==============================================================================
+# 8. Inline Service Choice Card & Single Source of Truth Tests
+# ==============================================================================
+def test_chat_ui_hint_service_choice_only_at_service_step(test_setup):
+    """/chat returns ui_hint='service_choice' and options=list(SERVICES) ONLY at service step; null otherwise."""
+    from app.agent import Agent
+    from app.validation import SERVICES
+    from tests.test_agent import FakeGroqClient
+
+    client, _, _ = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+    future_date = (datetime.now(ZoneInfo("Asia/Karachi")).date() + timedelta(days=2)).isoformat()
+
+    r1 = client.post("/chat", json={"message": "I want to book an appointment"})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    sid = d1["session_id"]
+    assert d1.get("ui_hint") is None
+    assert d1.get("options") is None
+
+    # Name provided -> asks for service -> ui_hint == "service_choice"
+    r2 = client.post("/chat", json={"session_id": sid, "message": "Test User"})
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["ui_hint"] == "service_choice"
+    assert d2["options"] == list(SERVICES)
+
+    # Service selected -> asks for date -> ui_hint is None
+    r3 = client.post("/chat", json={"session_id": sid, "message": SERVICES[0]})
+    assert r3.status_code == 200
+    d3 = r3.json()
+    assert d3.get("ui_hint") is None
+    assert d3.get("options") is None
+    assert "date" in d3["reply"].lower()
+
+    # Date -> asks for time -> ui_hint == "time_choice"; remaining steps -> ui_hint is None
+    r_date = client.post("/chat", json={"session_id": sid, "message": future_date})
+    assert r_date.status_code == 200
+    assert r_date.json().get("ui_hint") == "time_choice"
+
+    for msg in ("2:00 PM", "03001234567", "customer@example.com", "yes"):
+        r_step = client.post("/chat", json={"session_id": sid, "message": msg})
+        assert r_step.status_code == 200
+        assert r_step.json().get("ui_hint") is None
+
+    # Reschedule flow never returns service_choice
+    r_res = client.post("/chat", json={"message": "I want to reschedule my appointment"})
+    assert r_res.status_code == 200
+    assert r_res.json().get("ui_hint") is None
+
+
+@pytest.mark.parametrize("service_name", __import__("app.validation", fromlist=["SERVICES"]).SERVICES)
+def test_every_shared_service_accepted_by_booking_flow_and_db(test_setup, service_name):
+    """Every service in SERVICES is accepted via /chat chip flow, advances to date, and books into SQLite."""
+    from app.agent import Agent
+    from tests.test_agent import FakeGroqClient
+
+    client, _, db_path = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+    future_date = (datetime.now(ZoneInfo("Asia/Karachi")).date() + timedelta(days=3)).isoformat()
+
+    r1 = client.post("/chat", json={"message": "I want to book an appointment"})
+    sid = r1.json()["session_id"]
+
+    r2 = client.post("/chat", json={"session_id": sid, "message": "Test User"})
+    assert r2.json()["ui_hint"] == "service_choice"
+    assert service_name in r2.json()["options"]
+
+    r3 = client.post("/chat", json={"session_id": sid, "message": service_name})
+    d3 = r3.json()
+    assert d3.get("ui_hint") is None
+    assert "date" in d3["reply"].lower()
+
+    client.post("/chat", json={"session_id": sid, "message": future_date})
+    client.post("/chat", json={"session_id": sid, "message": "3:00 PM"})
+    client.post("/chat", json={"session_id": sid, "message": "03001234567"})
+    client.post("/chat", json={"session_id": sid, "message": "customer@example.com"})
+    r_done = client.post("/chat", json={"session_id": sid, "message": "yes"})
+    assert r_done.json()["booking"]["service_type"] == service_name
+
+    with get_db(db_path=db_path) as conn:
+        row = conn.execute(
+            "SELECT service_type FROM appointments WHERE reference_code=?",
+            (r_done.json()["booking"]["reference_code"],),
+        ).fetchone()
+        assert row is not None and row["service_type"] == service_name
+
+
+def test_single_source_of_truth_services_match_db_and_ui():
+    """SERVICES in app.validation matches DB CHECK constraint, tools, and static/index.html."""
+    import re
+    from app.database import SCHEMA_SQL, VALID_SERVICE_TYPES
+    from app.tools import VALID_SERVICES
+    from app.validation import SERVICES
+
+    assert SERVICES == VALID_SERVICE_TYPES
+    assert SERVICES == VALID_SERVICES
+    for svc in SERVICES:
+        assert f"'{svc}'" in SCHEMA_SQL
+
+    index_html = (Path(__file__).resolve().parent.parent / "static" / "index.html").read_text(encoding="utf-8")
+    ui_services = tuple(re.findall(r'data-service="([^"]+)"', index_html))
+    assert ui_services == SERVICES
+
+
+def test_frontend_inline_service_card_contract():
+    """Verify static/app.js and static/style.css implement XSS-safe inline service chips driven by ui_hint."""
+    root = Path(__file__).resolve().parent.parent
+    app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    style_css = (root / "static" / "style.css").read_text(encoding="utf-8")
+
+    assert 'data.ui_hint === "service_choice"' in app_js
+    assert "appendServiceChoiceCard(contentCol, data.options)" in app_js
+    assert "CHOOSE A SERVICE" in app_js
+    assert "Tap a service, or type it below." in app_js
+    assert 'chip.type = "button"' in app_js
+    assert "chip.textContent = String(serviceName)" in app_js
+    assert "disableOlderChoiceCards()" in app_js
+    assert "await sendMessage(String(serviceName))" in app_js
+
+    assert ".inline-service-chip" in style_css
+    assert "border: 1.5px solid #F97316" in style_css
+    assert "color: #C2410C" in style_css
+    assert "background: #FFEDD5" in style_css
+
+
+def test_chat_booking_range_display_and_raw_db_time_slot(test_setup):
+    """Summary & final confirmation show '12:00 PM \u2013 1:00 PM PKT', API returns time_slot + time_display, DB keeps '12:00'."""
+    from app.agent import Agent
+    from tests.test_agent import FakeGroqClient
+
+    client, _, db_path = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+    future_date = (datetime.now(ZoneInfo("Asia/Karachi")).date() + timedelta(days=4)).isoformat()
+
+    r1 = client.post("/chat", json={"message": "I want to book an appointment"})
+    sid = r1.json()["session_id"]
+    for msg in ("Range User", "RAG Systems", future_date, "12:00 PM", "03001234567"):
+        client.post("/chat", json={"session_id": sid, "message": msg})
+
+    r_sum = client.post("/chat", json={"session_id": sid, "message": "customer@example.com"})
+    assert "12:00 PM \u2013 1:00 PM PKT" in r_sum.json()["reply"]
+
+    r_done = client.post("/chat", json={"session_id": sid, "message": "yes"})
+    d_done = r_done.json()
+    assert "12:00 PM \u2013 1:00 PM PKT" in d_done["reply"]
+    assert d_done["booking"]["time_slot"] == "12:00"
+    assert d_done["booking"]["time_display"] == "12:00 PM \u2013 1:00 PM PKT"
+
+    with get_db(db_path=db_path) as conn:
+        row = conn.execute(
+            "SELECT time_slot FROM appointments WHERE reference_code=?",
+            (d_done["booking"]["reference_code"],),
+        ).fetchone()
+        assert row is not None and row["time_slot"] == "12:00"
+
+    # Frontend card prefers time_display and falls back to time_slot
+    app_js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text(encoding="utf-8")
+    assert "const timeDisplay = booking.time_display || booking.time_slot;" in app_js
+
+
+def test_chat_ui_hint_time_choice_booking_and_reschedule_with_booked_slots(test_setup):
+    """Verify ui_hint='time_choice' and slot_picker appear ONLY at time steps (booking & reschedule), with no PII."""
+    from app.agent import Agent
+    from app.tools import book_appointment
+    from tests.test_agent import FakeGroqClient
+
+    client, _, db_path = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+
+    pkt_now = datetime.now(ZoneInfo("Asia/Karachi"))
+    future_date = (pkt_now.date() + timedelta(days=5)).isoformat()
+    future_date_2 = (pkt_now.date() + timedelta(days=6)).isoformat()
+
+    # Seed a booked slot (13:00) on future_date with PII that must NEVER appear in slot_picker
+    seeded = book_appointment(
+        "Secret Owner",
+        "03009998877",
+        "secret.owner@example.com",
+        "RAG Systems",
+        future_date,
+        "13:00",
+        db_path=db_path,
+    )
+    assert seeded["success"] is True
+    ref_code = seeded["data"]["reference_code"]
+
+    # 1. Booking flow: non-time steps have ui_hint != 'time_choice' and slot_picker is None
+    r1 = client.post("/chat", json={"message": "I want to book an appointment"})
+    sid = r1.json()["session_id"]
+    assert r1.json()["ui_hint"] is None
+    assert r1.json()["slot_picker"] is None
+
+    r2 = client.post("/chat", json={"session_id": sid, "message": "Test Booker"})
+    assert r2.json()["ui_hint"] == "service_choice"
+    assert r2.json()["slot_picker"] is None
+
+    r3 = client.post("/chat", json={"session_id": sid, "message": "RAG Systems"})
+    assert r3.json()["ui_hint"] is None
+    assert r3.json()["slot_picker"] is None
+
+    # Date provided -> asks for time -> ui_hint == "time_choice" with 10 slots
+    r4 = client.post("/chat", json={"session_id": sid, "message": future_date})
+    d4 = r4.json()
+    assert d4["ui_hint"] == "time_choice"
+    sp = d4["slot_picker"]
+    assert sp["date"] == future_date
+    assert sp["timezone"] == "PKT"
+    assert len(sp["slots"]) == 10
+    assert [s["start"] for s in sp["slots"]] == [f"{h:02d}:00" for h in range(11, 21)]
+    for s in sp["slots"]:
+        assert "selected" not in s
+        assert "PKT" in s["display"]
+    slot_13 = next(s for s in sp["slots"] if s["start"] == "13:00")
+    assert slot_13["available"] is False
+    slot_14 = next(s for s in sp["slots"] if s["start"] == "14:00")
+    assert slot_14["available"] is True
+
+    # Ensure zero PII leaks in slot_picker payload
+    sp_text = str(sp)
+    assert "Secret Owner" not in sp_text
+    assert "03009998877" not in sp_text
+    assert "secret.owner@example.com" not in sp_text
+
+    # Manual entry of booked slot (13:00) is rejected and keeps ui_hint='time_choice'
+    r_taken = client.post("/chat", json={"session_id": sid, "message": "1:00 PM"})
+    dt = r_taken.json()
+    assert dt["ui_hint"] == "time_choice"
+    assert dt["slot_picker"] is not None
+    assert "not available" in dt["reply"].lower() or "just taken" in dt["reply"].lower()
+
+    # Clicking an available chip sends raw start ("14:00") and advances to phone with ui_hint=None
+    r5 = client.post("/chat", json={"session_id": sid, "message": "14:00"})
+    d5 = r5.json()
+    assert d5["ui_hint"] is None
+    assert d5["slot_picker"] is None
+    assert "phone" in d5["reply"].lower()
+
+    # 2. Reschedule flow: asks for time -> ui_hint == "time_choice"
+    book_appointment(
+        "Other Owner",
+        "03001112233",
+        "other@example.com",
+        "Custom AI Solutions",
+        future_date_2,
+        "16:00",
+        db_path=db_path,
+    )
+    r_res1 = client.post("/chat", json={"message": f"I want to reschedule {ref_code}"})
+    sid_r = r_res1.json()["session_id"]
+    assert r_res1.json()["ui_hint"] is None
+
+    r_res2 = client.post("/chat", json={"session_id": sid_r, "message": "secret.owner@example.com"})
+    assert r_res2.json()["ui_hint"] is None
+
+    r_res3 = client.post("/chat", json={"session_id": sid_r, "message": future_date_2})
+    dr3 = r_res3.json()
+    assert dr3["ui_hint"] == "time_choice"
+    assert dr3["slot_picker"]["date"] == future_date_2
+    assert len(dr3["slot_picker"]["slots"]) == 10
+    assert next(s for s in dr3["slot_picker"]["slots"] if s["start"] == "16:00")["available"] is False
+
+    # Chip click ("15:00") moves to confirmation with ui_hint=None
+    r_res4 = client.post("/chat", json={"session_id": sid_r, "message": "15:00"})
+    assert r_res4.json()["ui_hint"] is None
+    assert r_res4.json()["slot_picker"] is None
+    assert "3:00 PM" in r_res4.json()["reply"]
+
+
+def test_chat_time_choice_race_condition_returns_friendly_message_and_fresh_picker(test_setup):
+    """If a slot is booked between rendering slot_picker and clicking/confirming, backend returns friendly message + fresh slot_picker."""
+    from app.agent import Agent
+    from app.tools import book_appointment
+    from tests.test_agent import FakeGroqClient
+
+    client, _, db_path = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+    future_date = (datetime.now(ZoneInfo("Asia/Karachi")).date() + timedelta(days=7)).isoformat()
+
+    r1 = client.post("/chat", json={"message": "I want to book an appointment"})
+    sid = r1.json()["session_id"]
+    client.post("/chat", json={"session_id": sid, "message": "Race User"})
+    client.post("/chat", json={"session_id": sid, "message": "RAG Systems"})
+    r_time = client.post("/chat", json={"session_id": sid, "message": future_date})
+    assert r_time.json()["ui_hint"] == "time_choice"
+    assert next(s for s in r_time.json()["slot_picker"]["slots"] if s["start"] == "15:00")["available"] is True
+
+    # Simulate another user taking 15:00 right before this user clicks 15:00
+    book_appointment(
+        "Fast Booker",
+        "03005556677",
+        "fast@example.com",
+        "Custom AI Solutions",
+        future_date,
+        "15:00",
+        db_path=db_path,
+    )
+
+    r_click = client.post("/chat", json={"session_id": sid, "message": "15:00"})
+    d_click = r_click.json()
+    assert "just taken" in d_click["reply"].lower()
+    assert d_click["ui_hint"] == "time_choice"
+    assert next(s for s in d_click["slot_picker"]["slots"] if s["start"] == "15:00")["available"] is False
+
+
+def test_chat_check_slots_outside_booking_flow_returns_slot_picker_and_click_does_not_book(test_setup):
+    """'Check slots' outside booking flow reuses slot_picker, and sending a raw start time does not start a booking."""
+    import json
+    from app.agent import Agent
+    from tests.test_agent import FakeCompletionResponse, FakeGroqClient, FakeToolCall
+
+    client, _, _ = test_setup
+    future_date = (datetime.now(ZoneInfo("Asia/Karachi")).date() + timedelta(days=8)).isoformat()
+    fake_client = FakeGroqClient([
+        FakeCompletionResponse(
+            tool_calls=[FakeToolCall("call_chk", "check_available_slots", json.dumps({"date": future_date}))]
+        ),
+        FakeCompletionResponse(content=f"Here are the available slots for {future_date}."),
+        FakeCompletionResponse(content="Would you like to book, reschedule, or cancel an appointment?"),
+    ])
+    agent = Agent(client=fake_client)
+    app.dependency_overrides[get_agent] = lambda: agent
+
+    r1 = client.post("/chat", json={"message": f"Check slots for {future_date}"})
+    d1 = r1.json()
+    assert d1["ui_hint"] == "time_choice"
+    assert d1["slot_picker"]["date"] == future_date
+    assert len(d1["slot_picker"]["slots"]) == 10
+
+    # Clicking a chip outside booking flow sends "13:00" and does NOT start booking_flow
+    sid = d1["session_id"]
+    r2 = client.post("/chat", json={"session_id": sid, "message": "13:00"})
+    assert r2.status_code == 200
+    assert agent.booking_flow.is_active(sid) is False
+
+
+def test_frontend_inline_time_card_contract():
+    """Verify static/app.js and static/style.css implement XSS-safe CHOOSE A TIME SLOT card."""
+    root = Path(__file__).resolve().parent.parent
+    app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    style_css = (root / "static" / "style.css").read_text(encoding="utf-8")
+
+    assert 'data.ui_hint === "time_choice"' in app_js
+    assert "appendTimeChoiceCard(contentCol, data.slot_picker)" in app_js
+    assert "CHOOSE A TIME SLOT" in app_js
+    assert "Tap a slot, or type a time below. Greyed slots are already booked." in app_js
+    assert ", already booked" in app_js
+    assert "chip.disabled = true" in app_js
+    assert "await sendMessage(String(slot.start || \"\"), displayStr)" in app_js
+
+    assert ".inline-time-grid" in style_css
+    assert "grid-template-columns: repeat(4, minmax(0, 1fr))" in style_css
+    assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in style_css
+    assert ".inline-time-chip.unavailable" in style_css
+    assert "border: 1.5px dashed #CBD5E1" in style_css
+    assert "text-decoration: line-through" in style_css
+    assert "filter: none" in style_css
+
+
+def test_check_slots_handoff_prefills_date_and_time_and_keeps_confirmation_gate(test_setup):
+    """action='book_slot' pre-fills date+time, asks only missing fields in order, keeps yes gate, and never leaks time_choice."""
+    from app.agent import Agent
+    from app.database import get_db
+    from tests.test_agent import FakeGroqClient
+
+    client, _, db_path = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+    future_date = (datetime.now(ZoneInfo("Asia/Karachi")).date() + timedelta(days=5)).isoformat()
+
+    r1 = client.post(
+        "/chat",
+        json={
+            "message": f"Book 1:00 PM – 2:00 PM PKT on {future_date}",
+            "action": "book_slot",
+            "date": future_date,
+            "time_slot": "13:00",
+        },
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    sid = d1["session_id"]
+    assert "1:00 pm" in d1["reply"].lower() and future_date in d1["reply"]
+    assert "name" in d1["reply"].lower()
+    assert d1["ui_hint"] is None
+    assert d1["slot_picker"] is None
+
+    # Name -> asks service (ui_hint='service_choice')
+    r2 = client.post("/chat", json={"session_id": sid, "message": "Handoff User"})
+    assert r2.json()["ui_hint"] == "service_choice"
+    assert r2.json()["slot_picker"] is None
+
+    # Service -> skips date & time -> asks phone (ui_hint=None)
+    r3 = client.post("/chat", json={"session_id": sid, "message": "RAG Systems"})
+    assert "phone" in r3.json()["reply"].lower()
+    assert r3.json()["ui_hint"] is None
+    assert r3.json()["slot_picker"] is None
+
+    # Phone -> asks email (ui_hint=None)
+    r4 = client.post("/chat", json={"session_id": sid, "message": "03001234567"})
+    assert "email" in r4.json()["reply"].lower()
+    assert r4.json()["ui_hint"] is None
+    assert r4.json()["slot_picker"] is None
+
+    # Email -> summary (not yet booked in DB)
+    r5 = client.post("/chat", json={"session_id": sid, "message": "handoff@example.com"})
+    assert "please confirm (yes/no)" in r5.json()["reply"].lower()
+    assert r5.json()["booking"] is None
+
+    with get_db(db_path=db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
+
+    # Explicit 'yes' completes booking
+    r6 = client.post("/chat", json={"session_id": sid, "message": "yes"})
+    d6 = r6.json()
+    assert d6["booking"] is not None
+    assert d6["booking"]["date"] == future_date
+    assert d6["booking"]["time_slot"] == "13:00"
+    assert "1:00 pm" in d6["reply"].lower()
+
+
+def test_check_slots_handoff_rejects_invalid_and_handles_race_condition(test_setup):
+    """Handoff rejects taken/past/out-of-hours/non-whole-hour/bad-date with fresh picker, and handles race at yes."""
+    from app.agent import Agent
+    from app.tools import book_appointment
+    from tests.test_agent import FakeGroqClient
+
+    client, _, db_path = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+    now_pkt = datetime.now(ZoneInfo("Asia/Karachi")).date()
+    future_date = (now_pkt + timedelta(days=5)).isoformat()
+    past_date = (now_pkt - timedelta(days=1)).isoformat()
+
+    book_appointment(
+        "Hidden User",
+        "03009998877",
+        "hidden@example.com",
+        "RAG Systems",
+        future_date,
+        "14:00",
+        db_path=db_path,
+    )
+
+    for bad_time in ("09:00", "21:00", "12:30", "14:00"):
+        r = client.post(
+            "/chat",
+            json={
+                "message": f"Book {bad_time} on {future_date}",
+                "action": "book_slot",
+                "date": future_date,
+                "time_slot": bad_time,
+            },
+        )
+        assert r.status_code == 200
+        d = r.json()
+        assert d["booking"] is None
+        assert d["ui_hint"] == "time_choice"
+        assert d["slot_picker"]["date"] == future_date
+        assert "Hidden User" not in str(d["slot_picker"])
+        assert "03009998877" not in str(d["slot_picker"])
+
+    for bad_date in (past_date, "not-a-date"):
+        r = client.post(
+            "/chat",
+            json={
+                "message": f"Book 13:00 on {bad_date}",
+                "action": "book_slot",
+                "date": bad_date,
+                "time_slot": "13:00",
+            },
+        )
+        assert r.status_code == 200
+        assert r.json()["booking"] is None
+
+    # Race condition: handoff 15:00, fill rest, another user takes 15:00 before 'yes'
+    r_start = client.post(
+        "/chat",
+        json={
+            "message": f"Book 3:00 PM on {future_date}",
+            "action": "book_slot",
+            "date": future_date,
+            "time_slot": "15:00",
+        },
+    )
+    sid = r_start.json()["session_id"]
+    for msg in ("Race Handoff", "RAG Systems", "03001234567", "race@example.com"):
+        client.post("/chat", json={"session_id": sid, "message": msg})
+
+    book_appointment(
+        "Stealer",
+        "03001112233",
+        "steal@example.com",
+        "Custom AI Solutions",
+        future_date,
+        "15:00",
+        db_path=db_path,
+    )
+
+    r_race = client.post("/chat", json={"session_id": sid, "message": "yes"})
+    dr = r_race.json()
+    assert "just taken" in dr["reply"].lower()
+    assert dr["ui_hint"] == "time_choice"
+    assert next(s for s in dr["slot_picker"]["slots"] if s["start"] == "15:00")["available"] is False
+    # Other collected fields preserved: picking 16:00 goes straight back to summary
+    r_fix = client.post("/chat", json={"session_id": sid, "message": "16:00"})
+    assert "please confirm (yes/no)" in r_fix.json()["reply"].lower()
+
+
+def test_completed_booking_does_not_leak_stale_time_or_show_time_card_at_name(test_setup):
+    """After a finished booking, 'I'd like the 1:00 PM slot on <date>' parses 13:00 cleanly with ui_hint=None at name step."""
+    from app.agent import Agent
+    from tests.test_agent import FakeGroqClient
+
+    client, _, _ = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+    now_pkt = datetime.now(ZoneInfo("Asia/Karachi")).date()
+    d1 = (now_pkt + timedelta(days=3)).isoformat()
+    d2 = (now_pkt + timedelta(days=4)).isoformat()
+
+    # Complete first booking at 11:00 AM
+    r1 = client.post("/chat", json={"message": "I want to book an appointment"})
+    sid = r1.json()["session_id"]
+    for msg in ("First User", "RAG Systems", d1, "11:00 AM", "03001234567", "first@example.com", "yes"):
+        client.post("/chat", json={"session_id": sid, "message": msg})
+
+    # Start second booking on same session with explicit 1:00 PM on d2
+    r_next = client.post("/chat", json={"session_id": sid, "message": f"I'd like the 1:00 PM slot on {d2}"})
+    dn = r_next.json()
+    assert "name" in dn["reply"].lower()
+    assert dn["ui_hint"] is None
+    assert dn["slot_picker"] is None
+
+    snap = real_agent.booking_flow.get_state_snapshot(sid)
+    assert snap.date == d2
+    assert snap.time == "13:00"
+    assert snap.name is None
+    assert snap.service is None
+
+
+def test_frontend_check_slots_handoff_contract():
+    """Verify Check Slots panel uses 5-col desktop / 2-col mobile grid, dark text on #F97316, client-side selection, and book_slot handoff."""
+    root = Path(__file__).resolve().parent.parent
+    index_html = (root / "static" / "index.html").read_text(encoding="utf-8")
+    app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    style_css = (root / "static" / "style.css").read_text(encoding="utf-8")
+
+    assert 'id="slotBookBtn"' in index_html
+    assert "Book this slot" in index_html
+    assert "slotSummaryText" in index_html
+
+    assert 'action: "book_slot"' in app_js
+    assert 'chip.setAttribute("aria-pressed"' in app_js
+    assert "isBookingHandoff" in app_js
+    assert "slots open" in app_js
+
+    assert "grid-template-columns: repeat(5, minmax(0, 1fr))" in style_css
+    assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in style_css
+    assert "color: #1E293B" in style_css

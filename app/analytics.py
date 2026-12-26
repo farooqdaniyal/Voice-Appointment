@@ -9,6 +9,8 @@ Features:
 - Appointment time_slot formatted into 12-hour AM/PM format.
 """
 
+import csv
+import io
 import os
 import re
 import sqlite3
@@ -196,7 +198,7 @@ def get_kpis(db_path: Union[str, Path]) -> Dict[str, Any]:
 def get_bookings_by_service(db_path: Union[str, Path]) -> Dict[str, int]:
     """
     Return booking counts grouped by service_type.
-    Ensures all 4 VALID_SERVICES are present in the output dictionary.
+    Ensures all VALID_SERVICES are present in the output dictionary.
     """
     result: Dict[str, int] = {svc: 0 for svc in VALID_SERVICES}
 
@@ -376,15 +378,31 @@ def get_active_bookings_per_day(db_path: Union[str, Path]) -> Dict[str, int]:
         conn.close()
 
 
+def _escape_like(term: str) -> str:
+    """Escape SQLite LIKE wildcards (\\, %, _) so user input matches literally."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def truncate_session_id(session_id: Optional[str], max_len: int = 12) -> str:
+    """Return a shortened session identifier for safe table display."""
+    clean = str(session_id or "").strip()
+    if len(clean) <= max_len:
+        return clean
+    return f"{clean[:max_len]}…"
+
+
 def get_filtered_appointments(
     db_path: Union[str, Path],
     status: str = "all",
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
+    search: Optional[str] = None,
+    service: Optional[str] = None,
+    sort_by: str = "appointment_date_desc",
     limit: int = 200,
 ) -> List[Dict[str, Any]]:
     """
-    Retrieve appointments matching status and date filters.
+    Retrieve appointments matching status, service, search, and date filters.
     Status options:
     - 'all': returns all records
     - 'booked': active appointments
@@ -413,6 +431,15 @@ def get_filtered_appointments(
         elif status_lower == "moved":
             query += " AND rescheduled_from IS NOT NULL AND rescheduled_from != ''"
 
+        if service and service.lower().strip() != "all":
+            query += " AND service_type = ?"
+            params.append(service.strip())
+
+        if search and search.strip():
+            escaped = f"%{_escape_like(search.strip())}%"
+            query += " AND (reference_code LIKE ? ESCAPE '\\' OR customer_name LIKE ? ESCAPE '\\')"
+            params.extend([escaped, escaped])
+
         if start_date:
             query += " AND date >= ?"
             params.append(str(start_date).strip())
@@ -421,7 +448,10 @@ def get_filtered_appointments(
             query += " AND date <= ?"
             params.append(str(end_date).strip())
 
-        query += " ORDER BY date DESC, time_slot DESC LIMIT ?"
+        if sort_by == "booked_at_desc":
+            query += " ORDER BY created_at DESC, id DESC LIMIT ?"
+        else:
+            query += " ORDER BY date DESC, time_slot DESC, id DESC LIMIT ?"
         params.append(int(limit))
 
         with conn:
@@ -511,5 +541,175 @@ def get_recent_security_events(
             return events
     except Exception:
         return []
+    finally:
+        conn.close()
+
+
+def appointments_to_masked_csv(rows: List[Dict[str, Any]]) -> str:
+    """Serialize masked appointment rows into a CSV string (never exports raw PII)."""
+    buf = io.StringIO()
+    fieldnames = [
+        "reference_code",
+        "customer_name",
+        "customer_phone",
+        "customer_email",
+        "service_type",
+        "date",
+        "time_slot",
+        "status",
+        "created_at",
+    ]
+    writer = csv.DictWriter(buf, fieldnames=fieldnames)
+    writer.writeheader()
+    for row in rows:
+        raw_phone = str(row.get("customer_phone") or "")
+        raw_email = str(row.get("customer_email") or "")
+        safe_phone = raw_phone if ("XXXX" in raw_phone or raw_phone == "***") else mask_phone(raw_phone)
+        safe_email = raw_email if ("***@" in raw_email or raw_email == "***") else mask_email(raw_email)
+        writer.writerow({
+            "reference_code": row.get("reference_code", ""),
+            "customer_name": row.get("customer_name", ""),
+            "customer_phone": safe_phone,
+            "customer_email": safe_email,
+            "service_type": row.get("service_type", ""),
+            "date": row.get("date", ""),
+            "time_slot": row.get("time_slot", ""),
+            "status": row.get("status", ""),
+            "created_at": row.get("created_at", ""),
+        })
+    return buf.getvalue()
+
+
+def get_filtered_call_logs(
+    db_path: Union[str, Path],
+    session_search: Optional[str] = None,
+    channel: str = "all",
+    status: str = "all",
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
+    """Retrieve call_logs filtered by partial escaped session_id, channel, and escalation status."""
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return []
+
+    try:
+        query = "SELECT * FROM call_logs WHERE 1=1"
+        params: List[Any] = []
+
+        if session_search and session_search.strip():
+            escaped = f"%{_escape_like(session_search.strip())}%"
+            query += " AND session_id LIKE ? ESCAPE '\\'"
+            params.append(escaped)
+
+        ch_lower = (channel or "all").lower().strip()
+        if ch_lower in ("text", "voice"):
+            query += " AND LOWER(interaction_type) = ?"
+            params.append(ch_lower)
+
+        st_lower = (status or "all").lower().strip()
+        if st_lower == "resolved":
+            query += " AND escalated = 0"
+        elif st_lower == "escalated":
+            query += " AND escalated = 1"
+
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(int(limit))
+
+        with conn:
+            rows = conn.execute(query, params).fetchall()
+            logs: List[Dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                item["session_id_short"] = truncate_session_id(item.get("session_id"))
+                item["transcript"] = mask_pii_in_text(item.get("transcript", ""))
+                item["summary"] = mask_pii_in_text(item.get("summary") or "")
+                item["escalation_reason"] = mask_pii_in_text(item.get("escalation_reason") or "")
+                item["created_at_pkt"] = format_timestamp_pkt(item.get("created_at"))
+                item["created_at"] = format_timestamp_pkt(item.get("created_at"))
+                logs.append(item)
+            return logs
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def get_filtered_security_events(
+    db_path: Union[str, Path],
+    event_type: str = "all",
+    limit: int = 200,
+) -> List[Dict[str, Any]]:
+    """Retrieve security_events filtered by event_type with masked details and PKT timestamps."""
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return []
+
+    try:
+        query = "SELECT * FROM security_events WHERE 1=1"
+        params: List[Any] = []
+
+        ev_lower = (event_type or "all").lower().strip()
+        if ev_lower != "all":
+            query += " AND LOWER(event_type) = ?"
+            params.append(ev_lower)
+
+        query += " ORDER BY id DESC LIMIT ?"
+        params.append(int(limit))
+
+        with conn:
+            rows = conn.execute(query, params).fetchall()
+            events: List[Dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                item["session_id"] = truncate_session_id(item.get("session_id"))
+                item["detail"] = mask_pii_in_text(item.get("detail") or "")
+                item["created_at_pkt"] = format_timestamp_pkt(item.get("created_at"))
+                item["created_at"] = format_timestamp_pkt(item.get("created_at"))
+                events.append(item)
+            return events
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
+def get_security_summary_counts(db_path: Union[str, Path]) -> Dict[str, int]:
+    """Return real counts per security_events.event_type plus call_logs.escalated."""
+    counts: Dict[str, int] = {
+        "total_events": 0,
+        "prompt_injection": 0,
+        "rate_limited": 0,
+        "verification_lockout": 0,
+        "auth_failure": 0,
+        "invalid_input": 0,
+        "escalated_calls": 0,
+    }
+    conn = _get_ro_connection(db_path)
+    if conn is None:
+        return counts
+
+    try:
+        with conn:
+            try:
+                rows = conn.execute(
+                    "SELECT event_type, COUNT(*) as c FROM security_events GROUP BY event_type"
+                ).fetchall()
+                for r in rows:
+                    et = str(r["event_type"])
+                    c = int(r["c"])
+                    counts["total_events"] += c
+                    if et in counts:
+                        counts[et] = c
+            except sqlite3.OperationalError:
+                pass
+
+            try:
+                row = conn.execute("SELECT COUNT(*) as c FROM call_logs WHERE escalated = 1").fetchone()
+                counts["escalated_calls"] = int(row["c"]) if row else 0
+            except sqlite3.OperationalError:
+                pass
+        return counts
+    except Exception:
+        return counts
     finally:
         conn.close()

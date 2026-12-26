@@ -26,20 +26,18 @@ from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Union
 from dotenv import load_dotenv
 
+from app.validation import SERVICES
+
 # Load environment variables from .env file
 load_dotenv()
 
 # Configurable database path from environment
 DEFAULT_DB_PATH = os.getenv("DB_PATH", "appointments.db")
 
-# Supported service catalog and domain constraints
-VALID_SERVICE_TYPES = (
-    "Custom AI Solutions",
-    "RAG Systems",
-    "Agentic Workflows",
-    "Full-Stack Web Dev",
-    "Workflow Automation",
-)
+# Supported service catalog and domain constraints (imported from single source of truth)
+VALID_SERVICE_TYPES = SERVICES
+_SERVICES_SQL_LIST = ",\n            ".join(f"'{s}'" for s in SERVICES)
+_SERVICES_MIGRATE_SQL_LIST = ",\n                            ".join(f"'{s}'" for s in SERVICES)
 
 VALID_STATUSES = ("booked", "canceled")
 VALID_INTERACTION_TYPES = ("voice", "text")
@@ -180,7 +178,7 @@ def get_db_session(
 # ==============================================================================
 # Database Initialization & Schema DDL
 # ==============================================================================
-SCHEMA_SQL = """
+SCHEMA_SQL = f"""
 -- =============================================================================
 -- Appointments Table
 -- Stores appointment records with customer info, service category, and status.
@@ -193,11 +191,7 @@ CREATE TABLE IF NOT EXISTS appointments (
     customer_email TEXT NOT NULL,
     service_type TEXT NOT NULL CHECK (
         service_type IN (
-            'Custom AI Solutions',
-            'RAG Systems',
-            'Agentic Workflows',
-            'Full-Stack Web Dev',
-            'Workflow Automation'
+            {_SERVICES_SQL_LIST}
         )
     ),
     date TEXT NOT NULL,
@@ -308,7 +302,7 @@ def init_db(db_path: Optional[Union[str, Path]] = None) -> None:
         ).fetchone()
         if row and row["sql"] and "Agentic Workflows" not in row["sql"]:
             conn.executescript(
-                """
+                f"""
                 CREATE TABLE appointments_migrated (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     reference_code TEXT UNIQUE NOT NULL,
@@ -317,11 +311,7 @@ def init_db(db_path: Optional[Union[str, Path]] = None) -> None:
                     customer_email TEXT NOT NULL,
                     service_type TEXT NOT NULL CHECK (
                         service_type IN (
-                            'Custom AI Solutions',
-                            'RAG Systems',
-                            'Agentic Workflows',
-                            'Full-Stack Web Dev',
-                            'Workflow Automation'
+                            {_SERVICES_MIGRATE_SQL_LIST}
                         )
                     ),
                     date TEXT NOT NULL,

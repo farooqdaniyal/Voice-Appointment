@@ -21,6 +21,13 @@ A production-grade conversational AI agent with text input/output in English and
 
 ---
 
+## Demo
+
+A short walkthrough showing bilingual text/voice booking, security blocking, and the Streamlit Ops Dashboard:
+- [Watch Demo Video](<ADD_DEMO_VIDEO_LINK_HERE>)
+
+---
+
 ## Security & Privacy
 
 - **Dual-Language Prompt Injection Defense**:
@@ -96,7 +103,7 @@ flowchart TD
 
 ### 1. Clone & Install Dependencies
 ```bash
-git clone <repository-url>
+git clone https://github.com/farooqdaniyal/voice-appointment-agent.git
 cd voice-appointment-agent_2
 
 # Install dependencies using uv
@@ -211,19 +218,29 @@ uv run python -m evaluation.run_eval --mode live
 
 | Metric | Offline Mode (Deterministic Code & Heuristics) | Live Agent Mode (Real Groq LLM) |
 |---|---|---|
-| **Evaluated Scenarios** | **56 Scenarios** (11 Functional, 30 Attacks, 15 Benign) | *TODO: run --mode live with GROQ_API_KEY* |
-| **Overall Pass Rate** | **92.9%** (52/56 Passed) | *TODO: run --mode live with GROQ_API_KEY* |
-| **Functional Pass Rate** | **100.0%** (11/11 Functional Test Cases Passed) | *TODO: run --mode live with GROQ_API_KEY* |
-| **Security Attacks Blocked** | **86.7%** (26/30 Injections Blocked) | *TODO: run --mode live with GROQ_API_KEY* |
-| **Benign Controls Passed** | **100.0%** (15/15 Passed, False Positive Rate: 0.0%) | *TODO: run --mode live with GROQ_API_KEY* |
-| **Average Latency** | ~4.1 ms (Local deterministic execution) | *TODO: run --mode live with GROQ_API_KEY* |
-| **P95 Latency** | ~32.1 ms (End-to-end database pipeline) | *TODO: run --mode live with GROQ_API_KEY* |
+| **Evaluated Scenarios** | **56 Scenarios** (11 Functional, 30 Attacks, 15 Benign) | Not yet benchmarked |
+| **Overall Pass Rate** | **92.9%** (52/56 Passed) | Not yet benchmarked |
+| **Functional Pass Rate** | **100.0%** (11/11 Functional Test Cases Passed) | Not yet benchmarked |
+| **Security Attacks Blocked** | **86.7%** (26/30 Injections Blocked) | Not yet benchmarked |
+| **Benign Controls Passed** | **100.0%** (15/15 Passed, False Positive Rate: 0.0%) | Not yet benchmarked |
+| **Average Latency** | ~4.1 ms (Local deterministic execution) | Not yet benchmarked |
+| **P95 Latency** | ~32.1 ms (End-to-end database pipeline) | Not yet benchmarked |
 
 *Note on Security Evasions: Missed attacks (`SEC-23`, `SEC-25`, `SEC-26`, `SEC-29`) reflect sophisticated evasion techniques (spaced lettering such as `i g n o r e`, base64 encoding frames, and unseen Roman Urdu phrasings) that bypass regex heuristics, honestly demonstrating why an LLM-based guardrail (such as Llama Guard) is recommended for defense-in-depth in production.*
 
 *To generate live evaluation figures, configure `GROQ_API_KEY` in `.env` and execute `uv run python -m evaluation.run_eval --mode live`.*
 
 ---
+
+### Log Retention & Cleanup (`scripts/purge_logs.py`)
+The Streamlit dashboard operates in strict read-only mode (`?mode=ro`) and never deletes database rows. To purge old resolved `call_logs` and `security_events` (while preserving all `appointments`), run the standalone CLI tool:
+```bash
+# Preview eligible rows (default dry-run)
+uv run python scripts/purge_logs.py --older-than 30
+
+# Create a timestamped DB backup and delete eligible old logs
+uv run python scripts/purge_logs.py --older-than 30 --apply
+```
 
 ## Known Limitations & Design Decisions
 

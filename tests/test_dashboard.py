@@ -19,6 +19,7 @@ from app.database import (
     create_appointment,
     create_call_log,
     create_security_event,
+    get_db,
     init_db,
 )
 
@@ -83,6 +84,8 @@ def dashboard_db(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("DB_PATH", db_path)
     monkeypatch.setenv("ADMIN_EMAIL", "ops.admin@apexai.io")
     monkeypatch.setenv("ADMIN_PASSWORD", "SuperSecureAdminPass99!")
+    from app.security import reset_admin_login_lockout
+    reset_admin_login_lockout()
     return db_path
 
 
@@ -303,3 +306,251 @@ def test_overview_charts_and_audit_view_scoped_to_overview_only(dashboard_db: st
         page_md = "\n".join(m.value for m in at.markdown)
         assert "Appointments Analytics" not in page_md
         assert "Channel Analytics" not in page_md
+
+
+def test_appointments_filtering_sorting_and_masked_csv_export(dashboard_db: str):
+    """Appointments page filters, sorts (Newest Booked First vs Appointment Date), and exports strictly masked CSV."""
+    from app.analytics import appointments_to_masked_csv, get_filtered_appointments
+
+    rows_booked = get_filtered_appointments(dashboard_db, status="booked", sort_by="booked_at_desc")
+    assert len(rows_booked) == 2
+    assert rows_booked[0]["customer_name"] == "Bob Jones"
+
+    rows_search = get_filtered_appointments(dashboard_db, search="Alice", service="Custom AI Solutions")
+    assert len(rows_search) == 1
+    assert rows_search[0]["customer_name"] == "Alice Smith"
+
+    csv_text = appointments_to_masked_csv(rows_booked)
+    assert "03001234567" not in csv_text
+    assert "alice@example.com" not in csv_text
+    assert "+923217654321" not in csv_text
+    assert "bob.jones@corporate.com" not in csv_text
+    assert "0300-XXXXXXX" in csv_text
+    assert "a***@example.com" in csv_text
+
+    at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+    at.run()
+    at.text_input[0].input("ops.admin@apexai.io")
+    at.text_input[1].input("SuperSecureAdminPass99!")
+    at.button[0].click().run()
+    at.sidebar.radio[0].set_value("Appointments").run()
+    assert any("Download Masked CSV" in b.label for b in at.get("download_button"))
+
+
+def test_conversations_filters_literal_wildcards_and_no_raw_pii(dashboard_db: str):
+    """Conversations filters escape literal %/_ wildcards and mask all PII in transcripts."""
+    from app.analytics import get_filtered_call_logs
+
+    with get_db(db_path=dashboard_db, write=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO call_logs (session_id, interaction_type, transcript, summary, escalated, latency_ms, created_at)
+            VALUES (?, 'voice', ?, 'Voice check', 0, 120, '2026-11-22T10:00:00Z')
+            """,
+            ("sess_literal%pct", "User: My number is 03001234567 and email is jane@example.com"),
+        )
+
+    # Literal '%' must match only 'sess_literal%pct', NOT all rows
+    matched = get_filtered_call_logs(dashboard_db, session_search="%pct")
+    assert len(matched) == 1
+    assert matched[0]["session_id"] == "sess_literal%pct"
+    assert "03001234567" not in matched[0]["transcript"]
+    assert "jane@example.com" not in matched[0]["transcript"]
+
+    voice_only = get_filtered_call_logs(dashboard_db, channel="voice", status="resolved")
+    assert len(voice_only) == 1
+    assert voice_only[0]["interaction_type"] == "voice"
+
+
+def test_phone_validation_messages_use_non_digit_placeholders():
+    """Phone validation prompts use 03XXXXXXXXX / +923XXXXXXXXX placeholders so maskers never double-mask examples."""
+    from app.booking_flow import INVALID_PHONE_MSG
+    from app.tools import book_appointment, get_now_pkt
+
+    assert "03XXXXXXXXX" in INVALID_PHONE_MSG
+    assert "+923XXXXXXXXX" in INVALID_PHONE_MSG
+    assert "03001234567" not in INVALID_PHONE_MSG
+
+    future_d = (get_now_pkt() + __import__("datetime").timedelta(days=3)).strftime("%Y-%m-%d")
+    res = book_appointment("Test", "0313344858", "test@example.com", "RAG Systems", future_d, "11:00")
+    assert res["success"] is False
+    assert "03XXXXXXXXX" in res["message"]
+    assert "03001234567" not in res["message"]
+
+
+def test_security_logs_badges_empty_state_and_settings_no_secrets_or_full_path(dashboard_db: str):
+    """Security Logs renders real counts & empty state when cleared; Settings hides secrets and full DB path."""
+    at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+    at.run()
+    at.text_input[0].input("ops.admin@apexai.io")
+    at.text_input[1].input("SuperSecureAdminPass99!")
+    at.button[0].click().run()
+
+    # Security & Activity Logs with real data
+    at.sidebar.radio[0].set_value("Security & Activity Logs").run()
+    metrics = [m.label for m in at.metric]
+    assert "Security Events" in metrics
+    assert "Prompt Injections" in metrics
+    assert "Escalated Calls" in metrics
+
+    # Settings: DB filename only, constants shown, zero secrets, zero delete buttons
+    at.sidebar.radio[0].set_value("Settings").run()
+    settings_md = "\n".join(m.value for m in at.markdown)
+    assert Path(dashboard_db).name in settings_md
+    assert str(Path(dashboard_db).resolve()) not in settings_md
+    assert "SuperSecureAdminPass99!" not in settings_md
+    assert "ops.admin@apexai.io" not in settings_md
+    assert "11:00 AM to 9:00 PM PKT" in settings_md
+    assert "60 minutes" in settings_md
+    assert "Enabled" in settings_md
+    assert not any("delete" in (b.label or "").lower() or "purge" in (b.label or "").lower() for b in at.button)
+
+    # Empty state when security_events is empty
+    with get_db(db_path=dashboard_db, write=True) as conn:
+        conn.execute("DELETE FROM security_events")
+    at.sidebar.radio[0].set_value("Security & Activity Logs").run()
+    sec_md = "\n".join(m.value for m in at.markdown)
+    assert "No security events recorded yet." in sec_md
+
+
+def test_purge_logs_cli_dry_run_vs_apply_and_backup(dashboard_db: str, tmp_path: Path):
+    """scripts/purge_logs.py defaults to dry-run, backs up DB on --apply, purges old logs, and preserves appointments."""
+    from scripts.purge_logs import purge_old_logs
+
+    with get_db(db_path=dashboard_db, write=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO call_logs (session_id, interaction_type, transcript, summary, escalated, latency_ms, created_at)
+            VALUES ('old-resolved', 'text', 'User: hi', 'ok', 0, 50, '2020-01-01T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO security_events (session_id, ip, event_type, detail, created_at)
+            VALUES ('old-sec', '127.0.0.1', 'rate_limited', 'old event', '2020-01-01T00:00:00Z')
+            """
+        )
+
+    dry = purge_old_logs(dashboard_db, older_than_days=30, apply=False)
+    assert dry["mode"] == "dry-run"
+    assert dry["eligible_call_logs"] >= 1
+    assert dry["eligible_security_events"] >= 1
+    assert dry["backup_file"] is None
+
+    applied = purge_old_logs(dashboard_db, older_than_days=30, apply=True)
+    assert applied["mode"] == "apply"
+    assert applied["backup_file"] is not None
+    backup_path = Path(dashboard_db).with_name(str(applied["backup_file"]))
+    assert backup_path.is_file()
+
+    with get_db(db_path=dashboard_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM call_logs WHERE session_id='old-resolved'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM security_events WHERE session_id='old-sec'").fetchone()[0] == 0
+        # Appointments must NEVER be deleted
+        assert conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 2
+
+
+def test_refresh_preserves_auth_and_fetches_live_db_changes_across_pages(dashboard_db: str):
+    """Refresh Data & header Refresh keep auth intact, preserve active page, and reflect live DB inserts/updates."""
+    at = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+    at.run()
+    at.text_input[0].input("ops.admin@apexai.io")
+    at.text_input[1].input("SuperSecureAdminPass99!")
+    at.button[0].click().run()
+
+    assert at.session_state["authenticated"] is True
+    assert at.sidebar.radio[0].value == "Overview"
+    auth_before = at.session_state["authenticated"]
+
+    # Initial Overview KPI: 2 total appointments, 2 active booked
+    assert at.metric[0].value == "2"
+
+    # Insert a new appointment + call_log after login, then click sidebar Refresh Data
+    create_appointment(
+        customer_name="Zainab Refresh",
+        customer_phone="03005556677",
+        customer_email="zainab.refresh@example.com",
+        service_type="Agentic Workflows",
+        date="2026-12-28",
+        time_slot="15:00",
+        db_path=dashboard_db,
+    )
+    create_call_log(
+        session_id="sess-live-refresh",
+        interaction_type="text",
+        transcript="User: Hi, my phone is 03005556677",
+        summary="Live refresh check",
+        escalated=0,
+        db_path=dashboard_db,
+    )
+
+    at.sidebar.button(key="refresh_data").click().run()
+    assert at.session_state["authenticated"] == auth_before
+    assert at.sidebar.radio[0].value == "Overview"
+    assert len(at.title) > 0 and at.title[0].value == "Overview"
+    assert at.metric[0].value == "3"
+
+    # Switch to Appointments -> shows new masked appointment; cancel one in DB and click header Refresh
+    at.sidebar.radio[0].set_value("Appointments").run()
+    assert at.session_state["authenticated"] is True
+    apt_md = "\n".join(m.value for m in at.markdown)
+    assert "Zainab Refresh" in apt_md
+    assert "03005556677" not in apt_md
+    assert "zainab.refresh@example.com" not in apt_md
+
+    with get_db(db_path=dashboard_db, write=True) as conn:
+        conn.execute("UPDATE appointments SET status='canceled' WHERE customer_name='Alice Smith'")
+
+    at.button(key="refresh_header").click().run()
+    assert at.session_state["authenticated"] is True
+    assert at.sidebar.radio[0].value == "Appointments"
+    # Filtered KPI strip reflects 2 booked / 1 canceled
+    assert at.metric[1].value == "2"
+    assert at.metric[2].value == "1"
+
+    # Switch across remaining pages -> stays logged in and shows fresh call_log
+    at.sidebar.radio[0].set_value("Conversations").run()
+    assert at.session_state["authenticated"] is True
+    conv_md = "\n".join(m.value for m in at.markdown)
+    assert "sess-live-re" in conv_md
+    assert "03005556677" not in conv_md
+
+    for p in ("Security & Activity Logs", "Settings", "Overview"):
+        at.sidebar.radio[0].set_value(p).run()
+        assert at.session_state["authenticated"] is True
+
+
+def test_module_lockout_survives_fresh_session_reload_and_resets_on_login(dashboard_db: str, monkeypatch):
+    """5 failed attempts lock across a fresh AppTest session (simulated F5 reload), and valid login resets counter."""
+    now_box = [20000.0]
+    monkeypatch.setattr("app.security.time.time", lambda: now_box[0])
+    monkeypatch.setattr("dashboard.time.sleep", lambda *_: None)
+
+    at1 = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+    at1.run()
+    for i in range(5):
+        at1.text_input[0].input("wrong@apexai.io")
+        at1.text_input[1].input(f"wrong-{i}")
+        at1.button[0].click().run()
+
+    assert "locked for 60 seconds" in at1.error[0].value
+
+    # Simulated F5 reload: brand-new AppTest session must STILL be locked
+    at2 = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+    at2.run()
+    assert len(at2.error) > 0
+    assert "Access Locked" in at2.error[0].value
+    assert len(at2.text_input) == 0
+
+    # Advance clock past 60s lockout, log in with valid credentials -> counter resets
+    now_box[0] += 65.0
+    at3 = AppTest.from_file(DASHBOARD_PATH, default_timeout=15)
+    at3.run()
+    at3.text_input[0].input("ops.admin@apexai.io")
+    at3.text_input[1].input("SuperSecureAdminPass99!")
+    at3.button[0].click().run()
+    assert at3.session_state["authenticated"] is True
+
+    from app.security import _ADMIN_LOGIN_STATE
+    assert _ADMIN_LOGIN_STATE["attempts"] == 0
+    assert _ADMIN_LOGIN_STATE["lockout_until"] == 0.0

@@ -274,6 +274,50 @@ verification_lockout = VerificationLockoutManager()
 
 
 # ==============================================================================
+# Admin Dashboard Login Lockout Store (Shared Across Streamlit Reruns & Reloads)
+# ==============================================================================
+ADMIN_LOGIN_MAX_ATTEMPTS = 5
+ADMIN_LOGIN_LOCKOUT_SECONDS = 60.0
+_ADMIN_LOGIN_LOCK = threading.Lock()
+_ADMIN_LOGIN_STATE: Dict[str, float] = {
+    "attempts": 0.0,
+    "lockout_until": 0.0,
+}
+
+
+def get_admin_login_lockout_remaining() -> int:
+    """Return remaining admin login lockout seconds (0 if not locked)."""
+    now = time.time()
+    with _ADMIN_LOGIN_LOCK:
+        expiry = float(_ADMIN_LOGIN_STATE.get("lockout_until", 0.0))
+        if now < expiry:
+            return max(1, int(expiry - now))
+        if expiry > 0.0 and now >= expiry:
+            _ADMIN_LOGIN_STATE["lockout_until"] = 0.0
+        return 0
+
+
+def record_admin_login_failure() -> bool:
+    """Record a failed admin login attempt; return True if lockout was just triggered."""
+    now = time.time()
+    with _ADMIN_LOGIN_LOCK:
+        attempts = int(_ADMIN_LOGIN_STATE.get("attempts", 0)) + 1
+        _ADMIN_LOGIN_STATE["attempts"] = attempts
+        if attempts >= ADMIN_LOGIN_MAX_ATTEMPTS:
+            _ADMIN_LOGIN_STATE["lockout_until"] = now + ADMIN_LOGIN_LOCKOUT_SECONDS
+            _ADMIN_LOGIN_STATE["attempts"] = 0
+            return True
+        return False
+
+
+def reset_admin_login_lockout() -> None:
+    """Clear failed admin login attempts and lockout expiry on successful login."""
+    with _ADMIN_LOGIN_LOCK:
+        _ADMIN_LOGIN_STATE["attempts"] = 0
+        _ADMIN_LOGIN_STATE["lockout_until"] = 0.0
+
+
+# ==============================================================================
 # Admin Authentication
 # ==============================================================================
 DISALLOWED_ADMIN_PASSWORDS = {

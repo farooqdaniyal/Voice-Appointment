@@ -16,6 +16,7 @@ from app.booking_flow import (
     _CONFIRM_NO_RE,
     _CONFIRM_YES_RE,
     _ESCAPE_RE,
+    _format_available_slots_12h,
     extract_date,
     extract_email,
     extract_time,
@@ -23,9 +24,14 @@ from app.booking_flow import (
 from app.database import get_appointment_by_ref
 from app.security import verification_lockout
 from app.tools import (
+    BUSINESS_START,
+    DAILY_SLOTS,
     GENERIC_MISMATCH_MSG,
+    LAST_SLOT_START,
+    build_slot_picker,
     cancel_appointment as tool_cancel_appointment,
     check_available_slots as tool_check_available_slots,
+    format_slot_range,
     format_time_12h,
     reschedule_appointment as tool_reschedule_appointment,
     verify_contact,
@@ -40,6 +46,11 @@ _RESCHEDULE_INTENT_RE = re.compile(
 )
 _PHONE_SCAN_RE = re.compile(r"\+?\d[\d\s\-\(\)\.]{4,}\d")
 _DIGITS_ONLY_RE = re.compile(r"^\+?\d[\d\s\-\(\)\.]{3,}$")
+_MISSING_AT_EMAIL_RE = re.compile(
+    r"(?:^|\s)[a-zA-Z0-9_.+-]*(?:gmail|yahoo|hotmail|outlook|icloud|protonmail|live|example)\.(?:com|net|org|pk|io|co)\b"
+    r"|\b[a-zA-Z0-9_.+-]+\.(?:com|net|org|pk|io|edu)\b",
+    re.IGNORECASE,
+)
 
 
 def _extract_ref_code(text: str) -> Optional[str]:
@@ -47,21 +58,24 @@ def _extract_ref_code(text: str) -> Optional[str]:
     return m.group(1).strip().upper() if m else None
 
 
-def _extract_contact_candidate(text: str) -> Tuple[Optional[str], bool]:
+def _extract_contact_candidate(text: str) -> Tuple[Optional[str], str]:
     """
     Extract a valid email or strictly normalized phone from text.
-    Returns (valid_contact, looks_like_malformed_phone).
+    Returns (valid_contact, issue_kind) where issue_kind is '', 'malformed_phone', or 'missing_at_email'.
     """
     raw = (text or "").strip()
     if not raw:
-        return None, False
+        return None, ""
 
     email_val, email_err, email_attempted = extract_email(raw, allow_spoken=False)
     if email_val is not None:
-        return email_val, False
+        return email_val, ""
     if email_attempted and email_err:
         # Wrong/invalid email format still treated as invalid verification attempt if it has '@'
-        return raw, False
+        return raw, ""
+
+    if "@" not in raw and _MISSING_AT_EMAIL_RE.search(raw):
+        return None, "missing_at_email"
 
     scan = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", raw)
     scan = re.sub(r"\b\d{1,2}:\d{2}\b", " ", scan)
@@ -69,20 +83,20 @@ def _extract_contact_candidate(text: str) -> Tuple[Optional[str], bool]:
     for m in _PHONE_SCAN_RE.finditer(scan):
         norm = strict_normalize_phone(m.group(0))
         if norm is not None:
-            return norm, False
+            return norm, ""
 
     direct_norm = strict_normalize_phone(scan)
     if direct_norm is not None:
-        return direct_norm, False
+        return direct_norm, ""
 
     # Check if user entered digits that look like a malformed/incomplete phone
     stripped_digits = re.sub(r"[\s\-\(\)\.]", "", scan)
     if _DIGITS_ONLY_RE.match(stripped_digits) or (
         re.search(r"\d{5,}", re.sub(r"\D", "", scan)) and not _REF_CODE_RE.search(raw)
     ):
-        return None, True
+        return None, "malformed_phone"
 
-    return None, False
+    return None, ""
 
 
 def _lockout_message(retry_after: int) -> str:
@@ -115,6 +129,8 @@ class ModifyFlowResult:
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)
     pending_confirmation: bool = False
     verification_failed_active: bool = False
+    ui_hint: Optional[str] = None
+    slot_picker: Optional[Dict[str, Any]] = None
 
 
 class ModifyFlowManager:
@@ -188,10 +204,10 @@ class ModifyFlowManager:
         new_time_slot: str,
         service_type: Optional[str] = None,
     ) -> str:
-        time_12h = format_time_12h(new_time_slot)
+        time_disp = format_slot_range(new_time_slot)
         svc_part = f"{service_type} " if service_type else ""
         return (
-            f"You are rescheduling {svc_part}appointment {reference_code} to {new_date} at {time_12h} PKT. "
+            f"You are rescheduling {svc_part}appointment {reference_code} to {new_date} at {time_disp}. "
             "Reply yes to confirm or no to cancel."
         )
 
@@ -297,13 +313,23 @@ class ModifyFlowManager:
                         verification_failed_active=True,
                     )
 
-                contact, is_malformed_phone = _extract_contact_candidate(clean_text)
-                if is_malformed_phone:
+                contact, issue_kind = _extract_contact_candidate(clean_text)
+                if issue_kind == "missing_at_email":
+                    return ModifyFlowResult(
+                        handled=True,
+                        reply=(
+                            "It looks like your email address may be missing '@' (for example, name@example.com). "
+                            "Please include '@' in your email address or share the phone number used for booking."
+                        ),
+                        pending_confirmation=False,
+                        verification_failed_active=state.verification_failed_active,
+                    )
+                if issue_kind == "malformed_phone":
                     return ModifyFlowResult(
                         handled=True,
                         reply=(
                             "Please provide a valid phone number (for example, an 11-digit Pakistani number "
-                            "like 03001234567 or +923001234567) or your email address."
+                            "like 03XXXXXXXXX or +923XXXXXXXXX) or your email address."
                         ),
                         pending_confirmation=False,
                         verification_failed_active=state.verification_failed_active,
@@ -434,6 +460,15 @@ class ModifyFlowManager:
                     state.pending_confirmation = False
                     state.pending_summary = None
                     state.new_time = None
+                    if ("already booked" in msg.lower() or "slot" in msg.lower()) and state.new_date:
+                        picker = build_slot_picker(state.new_date)
+                        return ModifyFlowResult(
+                            handled=True,
+                            reply=f"That slot was just taken! {msg}",
+                            pending_confirmation=False,
+                            ui_hint="time_choice" if picker else None,
+                            slot_picker=picker,
+                        )
                     return ModifyFlowResult(handled=True, reply=msg, pending_confirmation=False)
 
                 if _CONFIRM_NO_RE.match(clean_text):
@@ -451,15 +486,23 @@ class ModifyFlowManager:
                 )
 
             # 5. Verified reschedule: collect new_date and new_time
+            had_date_before = bool(state.new_date)
             iso_date, date_err, _ = extract_date(clean_text)
             if date_err:
                 return ModifyFlowResult(handled=True, reply=date_err, pending_confirmation=False)
             if iso_date:
                 state.new_date = iso_date
 
-            hh_mm, time_err, _ = extract_time(clean_text, allow_bare_hour=bool(state.new_date and not state.new_time))
+            hh_mm, time_err, time_att = extract_time(clean_text, allow_bare_hour=bool(state.new_date and not state.new_time))
             if time_err:
-                return ModifyFlowResult(handled=True, reply=time_err, pending_confirmation=False)
+                picker = build_slot_picker(state.new_date) if state.new_date else None
+                return ModifyFlowResult(
+                    handled=True,
+                    reply=time_err,
+                    pending_confirmation=False,
+                    ui_hint="time_choice" if picker else None,
+                    slot_picker=picker,
+                )
             if hh_mm:
                 state.new_time = hh_mm
 
@@ -476,10 +519,25 @@ class ModifyFlowManager:
                     pending_confirmation=False,
                 )
             if not state.new_time:
+                picker = build_slot_picker(state.new_date)
+                if had_date_before and not iso_date and not time_att:
+                    slots_list = _format_available_slots_12h(DAILY_SLOTS)
+                    return ModifyFlowResult(
+                        handled=True,
+                        reply=(
+                            f"Please choose a whole-hour slot between {format_time_12h(BUSINESS_START)} "
+                            f"and {format_time_12h(LAST_SLOT_START)} PKT. Valid slots: {slots_list}."
+                        ),
+                        pending_confirmation=False,
+                        ui_hint="time_choice" if picker else None,
+                        slot_picker=picker,
+                    )
                 return ModifyFlowResult(
                     handled=True,
                     reply="What new time slot would you like?",
                     pending_confirmation=False,
+                    ui_hint="time_choice" if picker else None,
+                    slot_picker=picker,
                 )
 
             avail_res = tool_check_available_slots(state.new_date)
@@ -493,7 +551,7 @@ class ModifyFlowManager:
                 )
             available = (avail_res.get("data") or {}).get("available_slots") or []
             if state.new_time not in available:
-                chosen_12h = format_time_12h(state.new_time)
+                chosen_12h = format_slot_range(state.new_time)
                 state.new_time = None
                 if not available:
                     failed_d = state.new_date
@@ -503,11 +561,14 @@ class ModifyFlowManager:
                         reply=f"Sorry, no slots are available on {failed_d}. Please choose another date.",
                         pending_confirmation=False,
                     )
-                avail_str = ", ".join(format_time_12h(s) for s in available)
+                avail_str = ", ".join(format_slot_range(s) for s in available)
+                picker = (avail_res.get("data") or {}).get("slot_picker")
                 return ModifyFlowResult(
                     handled=True,
-                    reply=f"Sorry, {chosen_12h} on {state.new_date} is not available. Available times on {state.new_date}: {avail_str}. Which time would you like?",
+                    reply=f"That slot was just taken ({chosen_12h} on {state.new_date} is not available). Available times on {state.new_date}: {avail_str}. Which time would you like?",
                     pending_confirmation=False,
+                    ui_hint="time_choice" if picker else None,
+                    slot_picker=picker,
                 )
 
             apt = get_appointment_by_ref(state.reference_code)

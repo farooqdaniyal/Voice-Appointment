@@ -6,7 +6,31 @@ from app.notifications or app.tools.
 """
 
 import re
-from typing import Optional
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+# Single source of truth for supported services across DB, tools, booking_flow, /chat, and UI
+SERVICES: Tuple[str, ...] = (
+    "Custom AI Solutions",
+    "RAG Systems",
+    "Agentic Workflows",
+    "Full-Stack Web Dev",
+    "Workflow Automation",
+)
+
+# Single source of truth for business hours and slot duration (PKT)
+SLOT_MINUTES = 60
+BUSINESS_START = "11:00"
+LAST_SLOT_START = "20:00"
+BUSINESS_END = "21:00"
+
+DAILY_SLOTS: List[str] = [
+    f"{hour:02d}:00"
+    for hour in range(
+        int(BUSINESS_START.split(":")[0]),
+        int(LAST_SLOT_START.split(":")[0]) + 1,
+    )
+]
 
 _E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
 
@@ -44,3 +68,149 @@ def normalize_phone(raw: str) -> Optional[str]:
         return compact
 
     return None
+
+
+_NUMBER_WORDS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+}
+_NUM_WORD_PAT = "|".join(_NUMBER_WORDS.keys())
+
+_TIME_AMPM_RE = re.compile(
+    rf"(?<![a-zA-Z0-9])(\d{{1,2}}|{_NUM_WORD_PAT})(?::(\d{{2}}))?\s*(a\.?\s*m\.?|p\.?\s*m\.?)(?!\w)",
+    re.IGNORECASE,
+)
+_TIME_BAJE_RE = re.compile(
+    rf"(?<![a-zA-Z0-9])(\d{{1,2}}|{_NUM_WORD_PAT})\s*baje\b",
+    re.IGNORECASE,
+)
+_TIME_24H_RE = re.compile(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)")
+_BARE_HOUR_RE = re.compile(rf"^\s*(\d+|{_NUM_WORD_PAT})\s*$", re.IGNORECASE)
+
+
+def _parse_hour_token(token: str) -> Optional[int]:
+    low = token.strip().lower()
+    if low in _NUMBER_WORDS:
+        return _NUMBER_WORDS[low]
+    if low.isdigit():
+        return int(low)
+    return None
+
+
+@dataclass(frozen=True)
+class TimeParseResult:
+    """Structured result from parse_time."""
+
+    status: str  # "ok" | "out_of_hours" | "not_whole_hour" | "invalid" | "ambiguous_multiple"
+    time: Optional[str] = None
+    times: Tuple[str, ...] = ()
+    minute: Optional[int] = None
+    attempted: bool = False
+
+
+def parse_time(text: str, allow_bare_hour: bool = False) -> TimeParseResult:
+    """
+    Shared time parser for booking and reschedule flows.
+    Uses DAILY_SLOTS (11:00–20:00 PKT, whole hours only).
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return TimeParseResult(status="invalid", attempted=False)
+
+    # Collect non-overlapping explicit time matches in text order
+    candidates: List[Tuple[int, int, str, int, int, Optional[str]]] = []
+    occupied: List[Tuple[int, int]] = []
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(not (end <= s or start >= e) for s, e in occupied)
+
+    for m in _TIME_AMPM_RE.finditer(raw):
+        s, e = m.span()
+        h = _parse_hour_token(m.group(1))
+        minute = int(m.group(2) or 0)
+        ampm_raw = re.sub(r"[^a-z]", "", m.group(3).lower())
+        if h is not None:
+            candidates.append((s, e, "ampm", h, minute, ampm_raw))
+            occupied.append((s, e))
+
+    for m in _TIME_BAJE_RE.finditer(raw):
+        s, e = m.span()
+        if _overlaps(s, e):
+            continue
+        h = _parse_hour_token(m.group(1))
+        if h is not None:
+            candidates.append((s, e, "baje", h, 0, None))
+            occupied.append((s, e))
+
+    for m in _TIME_24H_RE.finditer(raw):
+        s, e = m.span()
+        if _overlaps(s, e):
+            continue
+        h = int(m.group(1))
+        minute = int(m.group(2))
+        candidates.append((s, e, "24h", h, minute, None))
+        occupied.append((s, e))
+
+    if not candidates and allow_bare_hour:
+        m_bare = _BARE_HOUR_RE.match(raw)
+        if m_bare:
+            h = _parse_hour_token(m_bare.group(1))
+            if h is not None:
+                candidates.append((0, len(raw), "bare", h, 0, None))
+
+    if not candidates:
+        return TimeParseResult(status="invalid", attempted=False)
+
+    candidates.sort(key=lambda item: item[0])
+
+    evaluated: List[TimeParseResult] = []
+    for _, _, kind, h, minute, ampm in candidates:
+        if kind == "ampm":
+            if not (1 <= h <= 12 and 0 <= minute <= 59):
+                evaluated.append(TimeParseResult(status="invalid", minute=minute, attempted=True))
+                continue
+            hour = (0 if h == 12 else h) if ampm == "am" else (12 if h == 12 else h + 12)
+        elif kind == "24h":
+            if not (0 <= h <= 23 and 0 <= minute <= 59):
+                evaluated.append(TimeParseResult(status="invalid", minute=minute, attempted=True))
+                continue
+            hour = h + 12 if 1 <= h <= 8 else h
+        else:
+            # bare or baje: 1-8 -> PM (13:00-20:00); 11-20 -> as-is; 0, 9, 10, 21+ -> out_of_hours
+            hour = h + 12 if 1 <= h <= 8 else h
+
+        if minute != 0:
+            evaluated.append(TimeParseResult(status="not_whole_hour", minute=minute, attempted=True))
+            continue
+
+        slot_24 = f"{hour:02d}:00"
+        if slot_24 not in DAILY_SLOTS:
+            evaluated.append(TimeParseResult(status="out_of_hours", time=slot_24, attempted=True))
+            continue
+
+        evaluated.append(TimeParseResult(status="ok", time=slot_24, attempted=True))
+
+    if len(evaluated) > 1:
+        distinct_times: List[str] = []
+        for idx, res in enumerate(evaluated):
+            label = res.time or raw[candidates[idx][0]:candidates[idx][1]]
+            if label not in distinct_times:
+                distinct_times.append(label)
+        if len(distinct_times) > 1:
+            return TimeParseResult(
+                status="ambiguous_multiple",
+                times=tuple(distinct_times),
+                attempted=True,
+            )
+
+    return evaluated[0]

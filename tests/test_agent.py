@@ -1136,13 +1136,16 @@ class _MockGroqHttpError(Exception):
 
 def test_tool_use_failed_retries_at_temp_zero_and_completes_booking(temp_db, monkeypatch):
     """tool_use_failed once -> retries with temperature=0 -> booking completes once."""
+    from app.tools import get_now_pkt
+
     monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    future_date = (get_now_pkt() + timedelta(days=5)).strftime("%Y-%m-%d")
     book_args = {
         "customer_name": "Sara Ali",
         "customer_phone": "03001234567",
         "customer_email": "sara@example.com",
         "service_type": "RAG Systems",
-        "date": "2026-12-22",
+        "date": future_date,
         "time_slot": "14:00",
         "user_confirmed": True,
     }
@@ -1176,15 +1179,18 @@ def test_tool_use_failed_retries_at_temp_zero_and_completes_booking(temp_db, mon
 
 def test_tool_use_failed_exhausts_primary_and_succeeds_on_fallback_model(temp_db, monkeypatch):
     """tool_use_failed on all 3 primary attempts -> succeeds on GROQ_FALLBACK_MODEL."""
+    from app.tools import get_now_pkt
+
     monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
     monkeypatch.setenv("GROQ_MODEL", "primary-model")
     monkeypatch.setenv("GROQ_FALLBACK_MODEL", "fallback-model")
+    future_date = (get_now_pkt() + timedelta(days=5)).strftime("%Y-%m-%d")
     book_args = {
         "customer_name": "Bilal Khan",
         "customer_phone": "03001234567",
         "customer_email": "bilal@example.com",
         "service_type": "Custom AI Solutions",
-        "date": "2026-12-23",
+        "date": future_date,
         "time_slot": "11:00",
         "user_confirmed": True,
     }
@@ -1280,7 +1286,7 @@ def test_post_booking_final_reply_failure_returns_deterministic_confirmation_no_
     assert res["booking"] is not None
     ref = res["booking"]["reference_code"]
     assert ref in res["reply"]
-    assert "4:00 PM PKT" in res["reply"]
+    assert "4:00 PM \u2013 5:00 PM PKT" in res["reply"]
     assert "Workflow Automation" in res["reply"]
     assert "trouble right now" not in res["reply"].lower()
     with get_db(db_path=temp_db) as conn:
@@ -1905,7 +1911,7 @@ def test_booking_succeeded_then_outage_returns_deterministic_confirmation(temp_d
     assert res["escalated"] is False
     assert res["booking"] is not None
     assert res["booking"]["reference_code"] in res["reply"]
-    assert "2:00 PM PKT" in res["reply"]
+    assert "2:00 PM \u2013 3:00 PM PKT" in res["reply"]
 
 
 def test_reschedule_summary_does_not_append_phone_question(temp_db):
@@ -2131,7 +2137,7 @@ def test_deterministic_booking_full_flow_without_llm(temp_db):
     assert "Please confirm (yes/no)." in r7["reply"]
     assert "Abdullah" in r7["reply"]
     assert "Agentic Workflows" in r7["reply"]
-    assert "8:00 PM PKT" in r7["reply"]
+    assert "8:00 PM \u2013 9:00 PM PKT" in r7["reply"]
     assert "+923001234567" in r7["reply"]
     assert "abdullah@gmail.com" in r7["reply"]
 
@@ -2238,10 +2244,10 @@ def test_deterministic_booking_change_field_refusal_escape_and_interruption(temp
     agent1.handle_message(sid1, "11:00 AM")
     agent1.handle_message(sid1, "03001234567")
     r_sum = agent1.handle_message(sid1, "bilal@example.com")
-    assert "11:00 AM PKT" in r_sum["reply"]
+    assert "11:00 AM \u2013 12:00 PM PKT" in r_sum["reply"]
 
     r_chg = agent1.handle_message(sid1, "change the time to 5 PM")
-    assert "5:00 PM PKT" in r_chg["reply"]
+    assert "5:00 PM \u2013 6:00 PM PKT" in r_chg["reply"]
     assert "Please confirm (yes/no)." in r_chg["reply"]
 
     r_conf = agent1.handle_message(sid1, "haan")
@@ -2375,7 +2381,7 @@ def test_tool_use_failed_partial_turns_and_slot_taken_between_summary_and_yes(te
 
     # Pick another slot and confirm
     r_new_time = agent.handle_message(sid, "7:00 PM")
-    assert "7:00 PM PKT" in r_new_time["reply"]
+    assert "7:00 PM \u2013 8:00 PM PKT" in r_new_time["reply"]
     r_done = agent.handle_message(sid, "yes")
     assert r_done["booking"] is not None
     assert r_done["booking"]["time_slot"] == "19:00"
@@ -2466,7 +2472,7 @@ def test_booking_flow_rejects_10_digit_phone_helps_after_3_attempts_and_does_not
 
     expected_err = (
         "Please provide a valid phone number (for example, an 11-digit Pakistani number "
-        "like 03001234567 or +923001234567). For an international number, start with + "
+        "like 03XXXXXXXXX or +923XXXXXXXXX). For an international number, start with + "
         "and the country code."
     )
 
@@ -2616,7 +2622,7 @@ def test_check_slots_pick_then_quick_reply_preserves_state_and_completes(temp_db
     assert "Test User" in r5["reply"]
     assert "RAG Systems" in r5["reply"]
     assert target_date in r5["reply"]
-    assert "6:00 PM PKT" in r5["reply"]
+    assert "6:00 PM \u2013 7:00 PM PKT" in r5["reply"]
 
     r6 = agent.handle_message(sid, "yes")
     assert r6["booking"] is not None
@@ -2771,7 +2777,7 @@ def test_booking_flow_various_field_orders_end_with_identical_summary(temp_db, o
     assert "Name: Test User" in last_res["reply"]
     assert "Service: RAG Systems" in last_res["reply"]
     assert target_date in last_res["reply"]
-    assert "Time: 6:00 PM PKT" in last_res["reply"]
+    assert "Time: 6:00 PM \u2013 7:00 PM PKT" in last_res["reply"]
     assert "Phone: +923001234567" in last_res["reply"]
     assert "Email: customer@example.com" in last_res["reply"]
     assert "Please confirm (yes/no)." in last_res["reply"]
@@ -2846,7 +2852,7 @@ def test_frontend_app_js_reuses_same_session_id_across_all_chat_paths():
     assert "sessionStorage.setItem(SESSION_KEY, sessionId)" in js_text
     # Service pills and slot chips both route through sendMessage(...)
     assert "await sendMessage(`I'd like to book an appointment for ${serviceName}.`)" in js_text
-    assert "sendMessage(msg);" in js_text
+    assert 'action: "book_slot"' in js_text
 
 
 # ==============================================================================
@@ -3160,3 +3166,352 @@ def test_routing_active_booking_switches_to_modify_flow_and_cancel_3_turn_verifi
     assert "canceled" in r_c5["reply"].lower()
     assert get_appointment_by_ref(ref, db_path=temp_db)["status"] == "canceled"
     assert len(client.recorded_calls) == 0
+
+
+# ==============================================================================
+# 18. Confirmation-Step Inline Edits, Dynamic Routing, Edit Cap & Pushback Tests
+# ==============================================================================
+def _reach_booking_summary(agent: Agent, sid: str, target_date: str, time_str: str = "2:00 PM"):
+    agent.handle_message(sid, "I want to book an appointment")
+    agent.handle_message(sid, "Test User")
+    agent.handle_message(sid, "RAG Systems")
+    agent.handle_message(sid, target_date)
+    agent.handle_message(sid, time_str)
+    agent.handle_message(sid, "03000000000")
+    return agent.handle_message(sid, "old@example.com")
+
+
+def test_confirmation_inline_email_edit_skips_phone_and_requires_fresh_yes(temp_db):
+    """
+    Covers (a), (b), (d), (e), (f):
+    - 'sorry email is wrong' at confirmation keeps other fields, asks ONLY email (never cancels).
+    - Invalid new email is rejected with re-ask, keeping other fields.
+    - Valid new email goes straight to 'Please confirm (yes/no).' without re-asking phone.
+    - Same-message correction ('email is wrong, it's new@example.com') works in one turn.
+    - Fresh 'yes' is required after any edit (an earlier 'yes' never carries over).
+    """
+    from app.tools import get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+    sid = "sess-conf-edit-email"
+
+    r_sum = _reach_booking_summary(agent, sid, d1)
+    assert "Please confirm (yes/no)." in r_sum["reply"]
+
+    # (a) 'sorry email is wrong' -> asks only for email, does NOT cancel
+    r_edit = agent.handle_message(sid, "sorry email is wrong")
+    assert "canceled" not in r_edit["reply"].lower()
+    assert "email" in r_edit["reply"].lower()
+    snap = agent.booking_flow.get_state_snapshot(sid)
+    assert snap.active is True
+    assert snap.name == "Test User"
+    assert snap.phone == "+923000000000"
+    assert snap.pending_confirmation is False
+
+    # (d) Invalid new email rejected with re-ask, other fields kept
+    r_bad_em = agent.handle_message(sid, "test@gmial.com")
+    assert "typo" in r_bad_em["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).phone == "+923000000000"
+
+    # (b) Valid new email goes straight to summary without re-asking phone
+    r_new_sum = agent.handle_message(sid, "test@example.com")
+    assert "phone number" not in r_new_sum["reply"].lower()
+    assert "test@example.com" in r_new_sum["reply"]
+    assert "Please confirm (yes/no)." in r_new_sum["reply"]
+
+    # (e) Same-message correction works in one turn and (f) resets confirmation
+    r_inline = agent.handle_message(sid, "email is wrong, it's new@example.com")
+    assert "new@example.com" in r_inline["reply"]
+    assert "Please confirm (yes/no)." in r_inline["reply"]
+    assert agent.booking_flow.get_state_snapshot(sid).pending_confirmation is True
+
+    # Cannot book while editing (no carry-over yes)
+    with get_db(db_path=temp_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0
+
+    r_yes = agent.handle_message(sid, "yes")
+    assert r_yes["booking"] is not None
+    with get_db(db_path=temp_db) as conn:
+        row = conn.execute("SELECT customer_email FROM appointments WHERE status='booked'").fetchone()
+        assert row is not None and row["customer_email"] == "new@example.com"
+    assert len(client.recorded_calls) == 0
+
+
+def test_confirmation_pushback_vague_wrong_time_validation_edit_cap_and_plain_no(temp_db):
+    """
+    Covers (c), (g), (h), (i), (j):
+    - (c) Pushback 'you have my number' shows masked summary, no repeated phone prompt, no escalation,
+          and sending it twice gives a progressing reply (no loop).
+    - (g) Changing time to out-of-hours or taken slot is rejected and keeps state consistent.
+    - (h) Vague 'something is wrong' asks which field.
+    - (i) Edit cap (5) is enforced.
+    - (j) Plain 'no' at confirmation cancels cleanly.
+    """
+    from app.tools import book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    book_appointment("Blocker", "03001112233", "blocker@example.com", "RAG Systems", d1, "16:00", db_path=temp_db)
+
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+
+    # (c) Pushback twice -> masked summary first, progressing reply second, 0 escalations
+    sid_pb = "sess-pushback"
+    _reach_booking_summary(agent, sid_pb, d1)
+    r_pb1 = agent.handle_message(sid_pb, "you have my number")
+    assert r_pb1["escalated"] is False
+    assert "03000000000" not in r_pb1["reply"]
+    assert "0300-XXXXXXX" in r_pb1["reply"]
+    assert "Confirm (yes/no), or tell me which detail to change." in r_pb1["reply"]
+
+    r_pb2 = agent.handle_message(sid_pb, "you have my number")
+    assert r_pb2["escalated"] is False
+    assert r_pb2["reply"] != r_pb1["reply"]
+    assert "reply yes to confirm" in r_pb2["reply"].lower()
+
+    # (g) Out-of-hours and taken slot rejected on edit
+    r_ooh = agent.handle_message(sid_pb, "change time to 10:00 AM")
+    assert "business hours" in r_ooh["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid_pb).name == "Test User"
+    r_taken = agent.handle_message(sid_pb, "4:00 PM")
+    assert "not available" in r_taken["reply"].lower()
+    r_open = agent.handle_message(sid_pb, "5:00 PM")
+    assert "5:00 PM \u2013 6:00 PM PKT" in r_open["reply"]
+    assert "Please confirm (yes/no)." in r_open["reply"]
+
+    # (h) Vague 'something is wrong' asks which field
+    sid_v = "sess-vague-edit"
+    _reach_booking_summary(agent, sid_v, d1)
+    r_vague = agent.handle_message(sid_v, "something is wrong")
+    assert "which detail would you like to change" in r_vague["reply"].lower()
+    r_pick = agent.handle_message(sid_v, "email")
+    assert "email" in r_pick["reply"].lower()
+    r_fix = agent.handle_message(sid_v, "fixed@example.com")
+    assert "fixed@example.com" in r_fix["reply"]
+
+    # (i) Edit cap (5) enforced
+    for idx in range(4):
+        agent.handle_message(sid_v, f"email is wrong, it's edit{idx}@example.com")
+    r_cap = agent.handle_message(sid_v, "email is wrong, it's edit5@example.com")
+    assert "maximum number of edits (5)" in r_cap["reply"].lower()
+    assert "start over" in r_cap["reply"].lower()
+
+    # (j) Plain 'no' at confirmation cancels cleanly
+    sid_no = "sess-plain-no"
+    _reach_booking_summary(agent, sid_no, d1)
+    r_no = agent.handle_message(sid_no, "no")
+    assert "canceled" in r_no["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid_no).active is False
+    assert len(client.recorded_calls) == 0
+
+
+def test_cancel_completion_clears_state_for_thanks_and_missing_at_email_hint(temp_db):
+    """
+    1. Missing-'@' email input during verification (e.g. STT 'namegmail.com') gives a helpful '@' hint
+       without corrupting verification state or incrementing lockout.
+    2. Saying 'thanks' after canceling an appointment gets a polite reply with zero stale mismatch error.
+    """
+    from app.database import get_appointment_by_ref
+    from app.tools import GENERIC_MISMATCH_MSG, book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    b = book_appointment("STT User", "03001234567", "customer@example.com", "RAG Systems", d1, "14:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+    sid = "sess-cancel-thanks-stt"
+
+    r1 = agent.handle_message(sid, f"I want to cancel {ref}")
+    assert "phone" in r1["reply"].lower() or "email" in r1["reply"].lower()
+
+    # Missing '@' email (voice STT artifact)
+    r_stt = agent.handle_message(sid, "customergmail.com")
+    assert "@" in r_stt["reply"]
+    assert r_stt["reply"] != GENERIC_MISMATCH_MSG
+    assert agent.modify_flow.is_active(sid) is True
+
+    # Correct email verifies -> confirm -> cancel
+    r_ok = agent.handle_message(sid, "customer@example.com")
+    assert "verified" in r_ok["reply"].lower()
+    r_done = agent.handle_message(sid, "yes")
+    assert "canceled" in r_done["reply"].lower()
+    assert get_appointment_by_ref(ref, db_path=temp_db)["status"] == "canceled"
+    assert agent.modify_flow.is_active(sid) is False
+
+    # Follow-up "thanks" must get a polite response, never stale mismatch
+    r_thanks = agent.handle_message(sid, "thanks")
+    assert "welcome" in r_thanks["reply"].lower()
+    assert "match" not in r_thanks["reply"].lower()
+    assert r_thanks["escalated"] is False
+    assert len(client.recorded_calls) == 0
+
+
+def test_booking_flow_rejects_past_day_month_without_year_rollover(temp_db):
+    """Yesterday's date ('23 dec' when today is Dec 24) is rejected immediately at date step without rolling to next year."""
+    from app.tools import get_now_pkt
+
+    now_pkt = get_now_pkt().date()
+    yesterday = now_pkt - timedelta(days=1)
+    # Only test month-day format when yesterday is in the same year
+    yesterday_label = yesterday.strftime("%d %b").lstrip("0")
+
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+    sid = "sess-past-day-month"
+
+    agent.handle_message(sid, "I want to book an appointment")
+    agent.handle_message(sid, "Test User")
+    agent.handle_message(sid, "RAG Systems")
+
+    r_past = agent.handle_message(sid, yesterday_label)
+    assert "past" in r_past["reply"].lower()
+    snap = agent.booking_flow.get_state_snapshot(sid)
+    assert snap.expected_field == "date"
+    assert snap.date is None
+
+    # Explicit future year (e.g. next year) IS accepted
+    explicit_future = f"{yesterday_label} {now_pkt.year + 1}"
+    r_ok = agent.handle_message(sid, explicit_future)
+    assert "time" in r_ok["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).date == f"{now_pkt.year + 1}-{yesterday.strftime('%m-%d')}"
+
+
+@pytest.mark.parametrize(
+    "raw,allow_bare,expected_status,expected_time",
+    [
+        ("1", True, "ok", "13:00"),
+        ("8", True, "ok", "20:00"),
+        ("11", True, "ok", "11:00"),
+        ("12", True, "ok", "12:00"),
+        ("14", True, "ok", "14:00"),
+        ("20", True, "ok", "20:00"),
+        ("9", True, "out_of_hours", "09:00"),
+        ("10", True, "out_of_hours", "10:00"),
+        ("0", True, "out_of_hours", "00:00"),
+        ("21", True, "out_of_hours", "21:00"),
+        ("25", True, "out_of_hours", "25:00"),
+        ("1", False, "invalid", None),
+        ("9 pm", True, "out_of_hours", "21:00"),
+        ("10 am", True, "out_of_hours", "10:00"),
+        ("1 am", True, "out_of_hours", "01:00"),
+        ("12:30 PM", True, "not_whole_hour", None),
+        ("4:15", True, "not_whole_hour", None),
+        ("25:00", True, "invalid", None),
+        ("abc", True, "invalid", None),
+        ("4 p.m.", False, "ok", "16:00"),
+        ("4pm", False, "ok", "16:00"),
+        ("4 P M", False, "ok", "16:00"),
+        ("four pm", False, "ok", "16:00"),
+        ("4 baje", False, "ok", "16:00"),
+        ("news load time is 4 pm", False, "ok", "16:00"),
+        ("4 pm or 5 pm", False, "ambiguous_multiple", None),
+    ],
+)
+def test_parse_time_shared_cases(raw, allow_bare, expected_status, expected_time):
+    from app.validation import parse_time
+
+    res = parse_time(raw, allow_bare_hour=allow_bare)
+    assert res.status == expected_status
+    assert res.time == expected_time
+
+
+def test_booking_flow_bare_hours_stt_and_confirmation_strictness(temp_db):
+    from app.database import get_db
+    from app.tools import get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+    sid = "sess-time-polish"
+
+    agent.handle_message(sid, "I want to book an appointment")
+    agent.handle_message(sid, "Ali Raza")
+    agent.handle_message(sid, "RAG Systems")
+    r_date = agent.handle_message(sid, d1)
+    assert "time" in r_date["reply"].lower()
+
+    # Out-of-hours bare hour '9' stays on time step
+    r_9 = agent.handle_message(sid, "9")
+    assert "we're open 11:00 am to 9:00 pm pkt (last slot starts 8:00 pm)" in r_9["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "time"
+
+    # Non-whole-hour '12:30 PM' stays on time step
+    r_half = agent.handle_message(sid, "12:30 PM")
+    assert "please choose a whole-hour slot between 11:00 am and 8:00 pm pkt" in r_half["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "time"
+
+    # Multiple times rejected cleanly
+    r_multi = agent.handle_message(sid, "4 pm or 5 pm")
+    assert "multiple times" in r_multi["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "time"
+
+    # Bare hour '1' -> 1:00 PM – 2:00 PM PKT echoed, advances to phone
+    r_1 = agent.handle_message(sid, "1")
+    assert "got it, 1:00 pm – 2:00 pm pkt." in r_1["reply"].lower()
+    assert "phone" in r_1["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).time == "13:00"
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "phone"
+
+    # Bare number at phone step must NOT be parsed as time
+    r_bad_phone = agent.handle_message(sid, "8")
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "phone"
+    assert "valid phone" in r_bad_phone["reply"].lower()
+
+    agent.handle_message(sid, "03001234567")
+    r_sum = agent.handle_message(sid, "ali@example.com")
+    assert "1:00 pm – 2:00 pm pkt" in r_sum["reply"].lower()
+
+    # Unclear confirmation inputs must NOT confirm
+    for noisy in ("yeas", "yes maybe", "hmm"):
+        r_noisy = agent.handle_message(sid, noisy)
+        assert "please reply yes to confirm, or tell me what to change." in r_noisy["reply"].lower()
+        assert agent.booking_flow.get_state_snapshot(sid).pending_confirmation is True
+
+    # Exact allow-list 'yes' confirms once
+    r_ok = agent.handle_message(sid, "yes")
+    assert "confirmed" in r_ok["reply"].lower()
+    with get_db(temp_db) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0]
+    assert count == 1
+
+
+def test_booking_flow_stt_sentence_time_and_reschedule_bare_hour(temp_db):
+    from app.tools import book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    d2 = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+
+    # 1) STT sentence at time step
+    sid_b = "sess-stt-time"
+    agent.handle_message(sid_b, "I want to book an appointment")
+    agent.handle_message(sid_b, "Sara Khan")
+    agent.handle_message(sid_b, "Agentic Workflows")
+    agent.handle_message(sid_b, d1)
+    r_stt = agent.handle_message(sid_b, "news load time is 4 pm")
+    assert "got it, 4:00 pm – 5:00 pm pkt." in r_stt["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid_b).time == "16:00"
+
+    # 2) Reschedule bare hour + confirmation strictness
+    b = book_appointment("Sara Khan", "03001234567", "sara@example.com", "Agentic Workflows", d1, "11:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+    sid_r = "sess-resched-bare"
+    agent.handle_message(sid_r, f"reschedule {ref}")
+    agent.handle_message(sid_r, "sara@example.com")
+    agent.handle_message(sid_r, d2)
+
+    r_bad = agent.handle_message(sid_r, "9")
+    assert "we're open 11:00 am to 9:00 pm pkt" in r_bad["reply"].lower()
+
+    r_sum = agent.handle_message(sid_r, "4")
+    assert "4:00 pm – 5:00 pm pkt" in r_sum["reply"].lower()
+
+    r_yeas = agent.handle_message(sid_r, "yeas")
+    assert "reply yes to confirm" in r_yeas["reply"].lower()
+
+    r_yes = agent.handle_message(sid_r, "yes")
+    assert "rescheduled" in r_yes["reply"].lower() or "4:00 pm – 5:00 pm pkt" in r_yes["reply"].lower()

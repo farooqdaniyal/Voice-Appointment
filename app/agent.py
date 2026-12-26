@@ -44,6 +44,7 @@ from app.tools import (
     book_appointment as tool_book_appointment,
     cancel_appointment as tool_cancel_appointment,
     check_available_slots as tool_check_available_slots,
+    format_slot_range,
     format_time_12h,
     get_now_pkt,
     mask_email,
@@ -380,6 +381,11 @@ _EXPLICIT_YES_NO_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GRATITUDE_RE = re.compile(
+    r"^(?:thanks?(?:\s+you)?|thank\s+u|thx|ty|shukriya|jazakallah|appreciate\s+it|great[,\s]+thanks?)[\s.!]*$",
+    re.IGNORECASE,
+)
+
 
 def _user_explicitly_requested_human(text: str) -> bool:
     """Return True only when user explicitly asks to speak with a human/agent/representative."""
@@ -435,10 +441,10 @@ def build_reschedule_summary(
     service_type: Optional[str] = None,
 ) -> str:
     """Deterministic reschedule confirmation summary built in code."""
-    time_12h = format_time_12h(new_time_slot)
+    time_disp = format_slot_range(new_time_slot)
     svc_part = f"{service_type} " if service_type else ""
     return (
-        f"You are rescheduling {svc_part}appointment {reference_code} to {new_date} at {time_12h} PKT. "
+        f"You are rescheduling {svc_part}appointment {reference_code} to {new_date} at {time_disp}. "
         f"Reply yes to confirm or no to cancel."
     )
 
@@ -556,7 +562,8 @@ def _missing_contact_prompt(has_phone: bool, has_email: bool) -> str:
 def _clean_artifacts(text: str) -> str:
     """Clean repeated ellipsis/dot artifacts, Unicode hyphens, and fragmented filler words."""
     # Normalize Unicode hyphens/dashes (e.g. non-breaking hyphen U+2011 in APT‑S2) to ASCII '-'
-    t = re.sub(r"[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", text)
+    # while preserving spaced en-dash slot ranges like '12:00 PM – 1:00 PM PKT'
+    t = re.sub(r"[\u2010\u2011\u2012\u2014\u2212]|(?<!\s)\u2013(?!\s)", "-", text)
     t = re.sub(
         r"\b(?:let'?s\s+let|let\s+us\s+let)\b\s*(?:(?:\.\.\.|\u2026|\.)\s*)*",
         "",
@@ -1702,25 +1709,25 @@ class Agent:
         if booking_data:
             service = booking_data.get("service_type") or "appointment"
             date_display = booking_data.get("formatted_date") or booking_data.get("date") or ""
-            time_12h = cls._format_time_12h_pkt(booking_data.get("time_slot") or "")
+            time_disp = booking_data.get("time_display") or format_slot_range(booking_data.get("time_slot") or "")
             if booking_data.get("new_reference_code"):
                 ref = booking_data["new_reference_code"]
                 return (
                     f"Your {service} appointment has been rescheduled to {date_display} "
-                    f"at {time_12h} PKT. New reference code: {ref}."
+                    f"at {time_disp}. New reference code: {ref}."
                 )
             ref = booking_data.get("reference_code") or ""
             return (
                 f"Your {service} appointment is confirmed for {date_display} "
-                f"at {time_12h} PKT. Reference code: {ref}."
+                f"at {time_disp}. Reference code: {ref}."
             )
         if canceled_data:
             ref = canceled_data.get("reference_code") or ""
             date_display = canceled_data.get("date") or ""
-            time_12h = cls._format_time_12h_pkt(canceled_data.get("time_slot") or "")
+            time_disp = canceled_data.get("time_display") or format_slot_range(canceled_data.get("time_slot") or "")
             return (
                 f"Your appointment (reference {ref}) for {date_display} "
-                f"at {time_12h} PKT has been canceled."
+                f"at {time_disp} has been canceled."
             )
         return None
 
@@ -1757,6 +1764,9 @@ class Agent:
         session_id: str,
         user_text: str,
         interaction_type: str = "text",
+        action: Optional[str] = None,
+        date: Optional[str] = None,
+        time_slot: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Process a user message through session context, LLM tool-calling loop,
@@ -1789,6 +1799,9 @@ class Agent:
         handled_by_booking_flow = False
         reask_after_llm: Optional[str] = None
         routed_handler = "llm"
+        ui_hint: Optional[str] = None
+        ui_options: Optional[List[str]] = None
+        slot_picker: Optional[Dict[str, Any]] = None
 
         # Deterministic path: user cannot verify phone/email during cancel or reschedule
         in_cancel_or_reschedule = bool(
@@ -1803,7 +1816,22 @@ class Agent:
         if _CANCEL_OR_RESCHEDULE_RE.search(raw_user_text or "") and not is_escape_phrase and self.booking_flow.is_active(session_id):
             self.booking_flow.reset_state(session_id)
 
-        if in_cancel_or_reschedule and _user_cannot_verify(raw_user_text):
+        if action == "book_slot":
+            self.modify_flow.reset_state(session_id)
+            self._set_session_meta(session_id, None, False)
+            flow_res = self.booking_flow.handle_slot_handoff(
+                session_id,
+                date=date,
+                time_slot=time_slot,
+            )
+            routed_handler = "booking_flow"
+            handled_by_booking_flow = True
+            final_reply = flow_res.reply or ""
+            ui_hint = flow_res.ui_hint
+            ui_options = flow_res.options
+            slot_picker = flow_res.slot_picker
+            turn_messages.append({"role": "assistant", "content": final_reply})
+        elif in_cancel_or_reschedule and _user_cannot_verify(raw_user_text):
             routed_handler = "deterministic"
             self.booking_flow.reset_state(session_id)
             self.modify_flow.reset_state(session_id)
@@ -1830,6 +1858,8 @@ class Agent:
                 executed_tool_calls.extend(mod_res.tool_calls)
                 keep_pending_confirmation = mod_res.pending_confirmation
                 verification_failed_in_turn = mod_res.verification_failed_active
+                ui_hint = mod_res.ui_hint
+                slot_picker = mod_res.slot_picker
                 turn_messages.append({"role": "assistant", "content": final_reply})
         else:
             flow_res = self.booking_flow.handle_turn(
@@ -1844,10 +1874,19 @@ class Agent:
                 booking_data = flow_res.booking_data
                 executed_tool_calls.extend(flow_res.tool_calls)
                 keep_pending_confirmation = flow_res.pending_confirmation
+                ui_hint = flow_res.ui_hint
+                ui_options = flow_res.options
+                slot_picker = flow_res.slot_picker
                 turn_messages.append({"role": "assistant", "content": final_reply})
             elif flow_res.pass_to_llm_with_reask:
                 reask_after_llm = flow_res.pass_to_llm_with_reask
                 keep_pending_confirmation = flow_res.pending_confirmation
+
+        if not final_reply and not self.booking_flow.is_active(session_id) and not self.modify_flow.is_active(session_id):
+            if _GRATITUDE_RE.match((raw_user_text or "").strip()):
+                routed_handler = "deterministic"
+                final_reply = "You're welcome! Let me know if you need anything else."
+                turn_messages.append({"role": "assistant", "content": final_reply})
 
         if not final_reply and pending_confirmation and _is_filler_only(raw_user_text) and not _EXPLICIT_YES_NO_RE.match((raw_user_text or "").strip()):
             routed_handler = "deterministic"
@@ -2092,6 +2131,11 @@ class Agent:
                                 booking_data = tool_result.get("data")
                             elif fname == "cancel_appointment" and tool_result.get("success"):
                                 canceled_data = tool_result.get("data")
+                            elif fname == "check_available_slots" and tool_result.get("success"):
+                                sp = (tool_result.get("data") or {}).get("slot_picker")
+                                if sp is not None:
+                                    ui_hint = "time_choice"
+                                    slot_picker = sp
                             elif (
                                 fname in ("cancel_appointment", "reschedule_appointment")
                                 and not tool_result.get("success")
@@ -2193,6 +2237,10 @@ class Agent:
 
         if booking_data is not None or canceled_data is not None or turn_escalated:
             self._set_session_meta(session_id, None, False)
+            if booking_data is not None or canceled_data is not None:
+                self.modify_flow.reset_state(session_id)
+                from app.security import verification_lockout
+                verification_lockout.reset_session(session_id)
         elif keep_pending_confirmation:
             self._set_session_meta(session_id, None, True)
         elif keep_pending_choice:
@@ -2240,6 +2288,9 @@ class Agent:
             "tool_calls": executed_tool_calls,
             "latency_ms": latency_ms,
             "booking": booking_data,
+            "ui_hint": ui_hint,
+            "options": ui_options,
+            "slot_picker": slot_picker,
         }
 
 

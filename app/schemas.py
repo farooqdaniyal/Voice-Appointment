@@ -23,6 +23,9 @@ class ChatRequest(BaseModel):
     """
     session_id: Optional[str] = None
     message: str = Field(..., min_length=1, max_length=1000)
+    action: Optional[str] = None
+    date: Optional[str] = None
+    time_slot: Optional[str] = None
 
     @field_validator("session_id", mode="before")
     @classmethod
@@ -54,6 +57,7 @@ class BookingSummary(BaseModel):
     reference_code: str
     date: str
     time_slot: str
+    time_display: Optional[str] = None
     service_type: str
     customer_name: Optional[str] = None
     customer_phone_masked: Optional[str] = None
@@ -68,6 +72,9 @@ class ChatResponse(BaseModel):
     reply: str
     escalated: bool = False
     booking: Optional[Dict[str, Any]] = None
+    ui_hint: Optional[str] = None
+    options: Optional[List[str]] = None
+    slot_picker: Optional[Dict[str, Any]] = None
 
 
 class SlotsResponse(BaseModel):
