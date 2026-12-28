@@ -37,13 +37,17 @@ from app.database import (
 )
 from app.notifications import notify_async
 from app.validation import (
+    BOOKING_WINDOW_DAYS,
     BUSINESS_END,
     BUSINESS_START,
     DAILY_SLOTS,
     LAST_SLOT_START,
     SERVICES,
     SLOT_MINUTES,
+    max_booking_date,
     normalize_phone as strict_normalize_phone,
+    today_pkt,
+    validate_booking_date,
 )
 
 # ==============================================================================
@@ -282,8 +286,9 @@ def parse_and_validate_date(date_str: str) -> Union[datetime, str]:
         return "Invalid date format. Expected YYYY-MM-DD."
 
     now_pkt = get_now_pkt()
-    if parsed_date.date() < now_pkt.date():
-        return "Cannot check or book slots for a past date."
+    res = validate_booking_date(parsed_date.date(), reference_today=now_pkt.date())
+    if res.status != "ok":
+        return res.message or "Invalid appointment date."
 
     return parsed_date
 

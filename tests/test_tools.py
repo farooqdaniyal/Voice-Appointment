@@ -69,7 +69,7 @@ def test_check_available_slots_rejects_past_date(temp_db):
     res = check_available_slots(past_date, db_path=temp_db)
 
     assert res["success"] is False
-    assert "past date" in res["message"].lower()
+    assert "already passed" in res["message"].lower() or "past date" in res["message"].lower()
     assert res["data"] is None
 
 

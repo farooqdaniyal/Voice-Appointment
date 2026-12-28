@@ -1256,12 +1256,14 @@ def test_all_attempts_and_fallback_fail_escalates_in_call_logs(temp_db, monkeypa
 def test_post_booking_final_reply_failure_returns_deterministic_confirmation_no_escalation(temp_db, monkeypatch):
     """If book_appointment succeeds and final-reply LLM calls fail across all tiers, return deterministic reply with ref code and NO escalation."""
     monkeypatch.setattr("app.agent.time.sleep", lambda *_: None)
+    from app.tools import get_now_pkt
+    future_date = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
     book_args = {
         "customer_name": "Nadia Malik",
         "customer_phone": "03001234567",
         "customer_email": "nadia@example.com",
         "service_type": "Workflow Automation",
-        "date": "2026-12-24",
+        "date": future_date,
         "time_slot": "16:00",
         "user_confirmed": True,
     }
@@ -1457,12 +1459,14 @@ def test_tier1_and_tier2_fail_gemini_drives_full_booking_flow(temp_db, monkeypat
     err_500 = _MockGroqHttpError("Groq outage", status_code=500)
     groq_client = FakeGroqClient([err_500] * 6)
 
+    from app.tools import get_now_pkt
+    future_date = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
     book_args = {
         "customer_name": "Ayesha Siddiqui",
         "customer_phone": "03001234567",
         "customer_email": "ayesha@example.com",
         "service_type": "RAG Systems",
-        "date": "2026-12-26",
+        "date": future_date,
         "time_slot": "15:00",
         "user_confirmed": True,
     }
@@ -1584,12 +1588,14 @@ def test_mid_turn_tier_switch_keeps_history_consistent(temp_db, monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test")
     monkeypatch.setenv("GEMINI_API_KEY", "gem_test")
 
+    from app.tools import get_now_pkt
+    future_date = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
     book_args = {
         "customer_name": "Zainab Tariq",
         "customer_phone": "03001234567",
         "customer_email": "zainab@example.com",
         "service_type": "Custom AI Solutions",
-        "date": "2026-12-27",
+        "date": future_date,
         "time_slot": "13:00",
         "user_confirmed": True,
     }
@@ -2192,7 +2198,7 @@ def test_deterministic_booking_validation_errors_and_slot_taken_recovery(temp_db
 
     # Past date rejected
     r_past = agent.handle_message(sid, "2020-01-01")
-    assert "past date" in r_past["reply"].lower()
+    assert "already passed" in r_past["reply"].lower() or "past" in r_past["reply"].lower()
 
     r_ok_date = agent.handle_message(sid, future_date)
     assert "time" in r_ok_date["reply"].lower()
@@ -2219,9 +2225,9 @@ def test_deterministic_booking_validation_errors_and_slot_taken_recovery(temp_db
     r_ok_phone = agent.handle_message(sid, "0300-1234567")
     assert "email" in r_ok_phone["reply"].lower()
 
-    # Typo domain email rejected
+    # Typo domain email asks once with suggestion
     r_typo = agent.handle_message(sid, "sara@gmial.com")
-    assert "typo" in r_typo["reply"].lower()
+    assert "did you mean sara@gmail.com?" in r_typo["reply"].lower()
 
     r_ok_email = agent.handle_message(sid, "sara@example.com")
     assert "Please confirm (yes/no)." in r_ok_email["reply"]
@@ -3210,9 +3216,11 @@ def test_confirmation_inline_email_edit_skips_phone_and_requires_fresh_yes(temp_
     assert snap.phone == "+923000000000"
     assert snap.pending_confirmation is False
 
-    # (d) Invalid new email rejected with re-ask, other fields kept
-    r_bad_em = agent.handle_message(sid, "test@gmial.com")
-    assert "typo" in r_bad_em["reply"].lower()
+    # (d) Typo email asks once; invalid email rejected with re-ask, other fields kept
+    r_typo_em = agent.handle_message(sid, "test@gmial.com")
+    assert "did you mean test@gmail.com" in r_typo_em["reply"].lower()
+    r_bad_em = agent.handle_message(sid, "bad-email@")
+    assert "invalid email" in r_bad_em["reply"].lower()
     assert agent.booking_flow.get_state_snapshot(sid).phone == "+923000000000"
 
     # (b) Valid new email goes straight to summary without re-asking phone
@@ -3350,13 +3358,12 @@ def test_cancel_completion_clears_state_for_thanks_and_missing_at_email_hint(tem
 
 
 def test_booking_flow_rejects_past_day_month_without_year_rollover(temp_db):
-    """Yesterday's date ('23 dec' when today is Dec 24) is rejected immediately at date step without rolling to next year."""
+    """Yesterday's explicit date is rejected as past; explicit date inside 40-day window is accepted."""
     from app.tools import get_now_pkt
 
     now_pkt = get_now_pkt().date()
     yesterday = now_pkt - timedelta(days=1)
-    # Only test month-day format when yesterday is in the same year
-    yesterday_label = yesterday.strftime("%d %b").lstrip("0")
+    future_in_window = now_pkt + timedelta(days=10)
 
     client = FakeGroqClient([])
     agent = Agent(client=client)
@@ -3366,17 +3373,156 @@ def test_booking_flow_rejects_past_day_month_without_year_rollover(temp_db):
     agent.handle_message(sid, "Test User")
     agent.handle_message(sid, "RAG Systems")
 
-    r_past = agent.handle_message(sid, yesterday_label)
-    assert "past" in r_past["reply"].lower()
+    r_past = agent.handle_message(sid, yesterday.isoformat())
+    assert "already passed" in r_past["reply"].lower() or "past" in r_past["reply"].lower()
     snap = agent.booking_flow.get_state_snapshot(sid)
     assert snap.expected_field == "date"
     assert snap.date is None
 
-    # Explicit future year (e.g. next year) IS accepted
-    explicit_future = f"{yesterday_label} {now_pkt.year + 1}"
+    # Explicit future date inside 40-day window IS accepted
+    explicit_future = future_in_window.strftime("%d %b %Y").lstrip("0")
     r_ok = agent.handle_message(sid, explicit_future)
     assert "time" in r_ok["reply"].lower()
-    assert agent.booking_flow.get_state_snapshot(sid).date == f"{now_pkt.year + 1}-{yesterday.strftime('%m-%d')}"
+    assert agent.booking_flow.get_state_snapshot(sid).date == future_in_window.isoformat()
+
+
+def test_booking_window_40_days_boundaries_and_timezone(temp_db, monkeypatch):
+    """Verify 40-day window boundaries, PKT timezone at 23:30 UTC, yearless rollover, tool/flow/reschedule enforcement, and system prompt."""
+    from datetime import timezone as dt_timezone
+    from app.agent import build_system_prompt
+    from app.tools import book_appointment, check_available_slots, reschedule_appointment
+    from app.validation import BOOKING_WINDOW_DAYS, max_booking_date, today_pkt, validate_booking_date
+
+    # 1. Timezone check: 23:30 UTC on 2026-12-28 == 04:30 PKT on 2026-12-29
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            utc_dt = datetime(2026, 12, 28, 23, 30, tzinfo=dt_timezone.utc)
+            return utc_dt.astimezone(tz) if tz else utc_dt.replace(tzinfo=None)
+
+    with monkeypatch.context() as m:
+        m.setattr("app.validation.datetime", _FixedDatetime)
+        assert today_pkt().isoformat() == "2026-12-29"
+        assert max_booking_date().isoformat() == (date(2026, 12, 29) + timedelta(days=BOOKING_WINDOW_DAYS)).isoformat()
+
+        # Boundaries around fixed PKT today (2026-12-29): Jan/Feb 2027 inside 40 days are valid
+        assert validate_booking_date(date(2026, 12, 28)).status == "past"
+        assert validate_booking_date(date(2026, 12, 29)).status == "ok"
+        assert validate_booking_date(date(2027, 1, 15)).status == "ok"
+        assert validate_booking_date(date(2026, 12, 29) + timedelta(days=BOOKING_WINDOW_DAYS)).status == "ok"
+        too_far = validate_booking_date(date(2026, 12, 29) + timedelta(days=BOOKING_WINDOW_DAYS + 1))
+        assert too_far.status == "too_far"
+        assert max_booking_date().isoformat() in (too_far.message or "")
+
+    # 2. Live PKT today: tool layer + booking flow + reschedule flow + system prompt
+    t_pkt = today_pkt()
+    max_d = max_booking_date()
+    over_d = max_d + timedelta(days=1)
+
+    assert max_d.isoformat() in build_system_prompt()
+
+    assert check_available_slots(over_d.isoformat(), db_path=temp_db)["success"] is False
+    b_over = book_appointment("Test User", "03001234567", "t@example.com", "RAG Systems", over_d.isoformat(), "13:00", db_path=temp_db)
+    assert b_over["success"] is False
+    assert max_d.isoformat() in b_over["message"]
+
+    # Booking flow rejects today+41, preserves state, accepts today+40, and handles yearless "1 jan" rollover
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+    sid = "sess-window-40"
+    agent.handle_message(sid, "I want to book an appointment")
+    agent.handle_message(sid, "Window User")
+    agent.handle_message(sid, "RAG Systems")
+
+    r_far = agent.handle_message(sid, over_d.isoformat())
+    assert str(BOOKING_WINDOW_DAYS) in r_far["reply"]
+    assert max_d.isoformat() in r_far["reply"]
+    snap = agent.booking_flow.get_state_snapshot(sid)
+    assert snap.expected_field == "date"
+    assert snap.name == "Window User"
+    assert snap.service == "RAG Systems"
+
+    # Yearless "1 jan" rolls to next year when Dec 28 -> 2027-01-01 (inside 40-day window)
+    r_jan = agent.handle_message(sid, "1 jan")
+    expected_jan = date(t_pkt.year + 1, 1, 1) if date(t_pkt.year, 1, 1) < t_pkt else date(t_pkt.year, 1, 1)
+    if expected_jan <= max_d:
+        assert agent.booking_flow.get_state_snapshot(sid).date == expected_jan.isoformat()
+        # Reset to test today+40 boundary
+        agent.booking_flow.reset_state(sid)
+        agent.handle_message(sid, "I want to book an appointment")
+        agent.handle_message(sid, "Window User")
+        agent.handle_message(sid, "RAG Systems")
+
+    r_edge = agent.handle_message(sid, max_d.isoformat())
+    assert "time" in r_edge["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).date == max_d.isoformat()
+
+    # Reschedule flow + tool reject today+41
+    b_ok = book_appointment("Resched User", "03001234567", "res@example.com", "RAG Systems", (t_pkt + timedelta(days=2)).isoformat(), "13:00", db_path=temp_db)
+    ref = b_ok["data"]["reference_code"]
+    r_tool_over = reschedule_appointment(ref, "res@example.com", over_d.isoformat(), "14:00", db_path=temp_db)
+    assert r_tool_over["success"] is False
+    assert max_d.isoformat() in r_tool_over["message"]
+
+    sid_r = "sess-resched-window"
+    agent.handle_message(sid_r, f"reschedule {ref}")
+    agent.handle_message(sid_r, "res@example.com")
+    r_mod_over = agent.handle_message(sid_r, over_d.isoformat())
+    assert max_d.isoformat() in r_mod_over["reply"]
+
+
+def test_email_typo_confirmation_accepts_suggestion_typed_and_new_email_without_loop(temp_db):
+    """Email typo asks once, accepts 'yes' for suggestion, accepts typed-as-correct, validates new email, never flags gmail.com."""
+    from app.tools import get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+
+    # 1. Accept suggestion via 'yes'
+    sid1 = "sess-typo-yes"
+    agent.handle_message(sid1, "I want to book an appointment")
+    agent.handle_message(sid1, "Ali Khan")
+    agent.handle_message(sid1, "RAG Systems")
+    agent.handle_message(sid1, d1)
+    agent.handle_message(sid1, "13:00")
+    agent.handle_message(sid1, "03001234567")
+
+    r_typo = agent.handle_message(sid1, "ali@gnail.com")
+    assert "did you mean ali@gmail.com?" in r_typo["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid1).email is None
+
+    r_yes = agent.handle_message(sid1, "yes")
+    assert "ali@gmail.com" in r_yes["reply"]
+    assert "please confirm (yes/no)." in r_yes["reply"].lower()
+
+    # 2. Confirm typed email as correct (not silently modified)
+    sid2 = "sess-typo-keep"
+    agent.handle_message(sid2, "I want to book an appointment")
+    agent.handle_message(sid2, "Sara Khan")
+    agent.handle_message(sid2, "RAG Systems")
+    agent.handle_message(sid2, d1)
+    agent.handle_message(sid2, "14:00")
+    agent.handle_message(sid2, "03001234567")
+
+    r_typo2 = agent.handle_message(sid2, "sara@yaho.com")
+    assert "did you mean sara@yahoo.com?" in r_typo2["reply"].lower()
+    r_keep = agent.handle_message(sid2, "keep what I typed")
+    assert "sara@yaho.com" in r_keep["reply"]
+    assert "please confirm (yes/no)." in r_keep["reply"].lower()
+
+    # 3. Normal gmail.com is NOT flagged
+    sid3 = "sess-normal-gmail"
+    agent.handle_message(sid3, "I want to book an appointment")
+    agent.handle_message(sid3, "Zara Khan")
+    agent.handle_message(sid3, "RAG Systems")
+    agent.handle_message(sid3, d1)
+    agent.handle_message(sid3, "15:00")
+    agent.handle_message(sid3, "03001234567")
+
+    r_norm = agent.handle_message(sid3, "zara@gmail.com")
+    assert "did you mean" not in r_norm["reply"].lower()
+    assert "please confirm (yes/no)." in r_norm["reply"].lower()
 
 
 @pytest.mark.parametrize(

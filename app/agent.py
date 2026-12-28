@@ -35,6 +35,7 @@ from app.database import create_call_log
 from app.modify_flow import ModifyFlowManager
 from app.tools import (
     BOOKING_TOOLS_SCHEMA,
+    BOOKING_WINDOW_DAYS,
     BUSINESS_END,
     BUSINESS_START,
     DAILY_SLOTS,
@@ -49,6 +50,7 @@ from app.tools import (
     get_now_pkt,
     mask_email,
     mask_phone,
+    max_booking_date,
     reschedule_appointment as tool_reschedule_appointment,
 )
 
@@ -842,6 +844,7 @@ def build_system_prompt() -> str:
     """
     now_pkt = get_now_pkt()
     today_str = now_pkt.strftime("%Y-%m-%d")
+    max_date_str = max_booking_date(reference_today=now_pkt.date()).strftime("%Y-%m-%d")
     weekday_str = now_pkt.strftime("%A")
     current_time_str = now_pkt.strftime("%H:%M")
 
@@ -854,6 +857,7 @@ def build_system_prompt() -> str:
 CURRENT CONTEXT (Asia/Karachi PKT):
 - Today's Date: {today_str} ({weekday_str})
 - Current Time: {current_time_str} PKT
+- Booking Window: Appointments can be booked from today ({today_str}) up to {max_date_str} ({BOOKING_WINDOW_DAYS} days ahead, PKT). If the user asks for a date beyond {max_date_str}, politely ask for a date inside that window.
 - Working Hours: {hours_12h} PKT (Monday to Sunday)
 - Available {SLOT_MINUTES}-minute Slots ({len(DAILY_SLOTS)} hourly slots): {slots_list}
 - Supported Services: {services_list}

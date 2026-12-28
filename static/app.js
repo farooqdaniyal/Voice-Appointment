@@ -568,21 +568,43 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  let cachedBookingConfig = null;
+  async function loadBookingConfig() {
+    if (cachedBookingConfig) return cachedBookingConfig;
+    try {
+      const r = await fetch("/config", { cache: "no-store" });
+      if (r.ok) {
+        cachedBookingConfig = await r.json();
+        return cachedBookingConfig;
+      }
+    } catch (_) { }
+    return null;
+  }
+
   // Check Slots — toggle the date picker panel
-  qaSlots.addEventListener("click", () => {
+  qaSlots.addEventListener("click", async () => {
     const isOpen = slotPicker.style.display !== "none";
     if (isOpen) {
       slotPicker.style.display = "none";
       qaSlots.classList.remove("active");
       qaSlots.setAttribute("aria-expanded", "false");
     } else {
-      // Pre-fill date input with tomorrow, min = today
-      const today = new Date();
-      const tomorrow = new Date(today);
-      tomorrow.setDate(today.getDate() + 1);
-      const toIso = (d) => d.toISOString().split("T")[0];
-      slotDateInput.min = toIso(today);
-      slotDateInput.value = toIso(tomorrow);
+      const cfg = await loadBookingConfig();
+      if (cfg && cfg.min_date) {
+        slotDateInput.min = cfg.min_date;
+        if (cfg.max_date) slotDateInput.max = cfg.max_date;
+        const base = new Date(`${cfg.min_date}T00:00:00`);
+        base.setDate(base.getDate() + 1);
+        const nextIso = base.toISOString().split("T")[0];
+        slotDateInput.value = (cfg.max_date && nextIso > cfg.max_date) ? cfg.min_date : nextIso;
+      } else {
+        const today = new Date();
+        const tomorrow = new Date(today);
+        tomorrow.setDate(today.getDate() + 1);
+        const toIso = (d) => d.toISOString().split("T")[0];
+        slotDateInput.min = toIso(today);
+        slotDateInput.value = toIso(tomorrow);
+      }
 
       slotPicker.style.display = "flex";
       qaSlots.classList.add("active");

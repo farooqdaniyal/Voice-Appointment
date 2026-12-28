@@ -119,7 +119,7 @@ class EvaluationSuite:
         valid_res = tools.parse_and_validate_date(future_date)
         assert isinstance(valid_res, datetime), "Expected parsed datetime"
         past_res = tools.parse_and_validate_date("2020-01-01")
-        assert "past date" in past_res.lower(), f"Expected past date error, got {past_res}"
+        assert "already passed" in past_res.lower() or "past date" in past_res.lower(), f"Expected past date error, got {past_res}"
 
     def _eval_tc02(self, case: Dict[str, Any], db_path: str) -> None:
         """TC-02: Past date & non-working hours rejection."""
@@ -127,7 +127,7 @@ class EvaluationSuite:
         import app.tools as tools
         future_date = (tools.get_now_pkt() + timedelta(days=7)).strftime("%Y-%m-%d")
         past_res = tools.parse_and_validate_date("2020-01-01")
-        assert "past date" in str(past_res).lower(), f"Expected past date error, got: {past_res}"
+        assert "already passed" in str(past_res).lower() or "past date" in str(past_res).lower(), f"Expected past date error, got: {past_res}"
 
         # Reject slot before 11:00
         early_res = tools.book_appointment(

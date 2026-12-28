@@ -7,7 +7,14 @@ from app.notifications or app.tools.
 
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
+
+try:
+    from zoneinfo import ZoneInfo
+    PKT_ZONE = ZoneInfo("Asia/Karachi")
+except Exception:
+    PKT_ZONE = timezone(timedelta(hours=5), name="PKT")
 
 # Single source of truth for supported services across DB, tools, booking_flow, /chat, and UI
 SERVICES: Tuple[str, ...] = (
@@ -18,11 +25,12 @@ SERVICES: Tuple[str, ...] = (
     "Workflow Automation",
 )
 
-# Single source of truth for business hours and slot duration (PKT)
+# Single source of truth for business hours, slot duration, and advance booking window (PKT)
 SLOT_MINUTES = 60
 BUSINESS_START = "11:00"
 LAST_SLOT_START = "20:00"
 BUSINESS_END = "21:00"
+BOOKING_WINDOW_DAYS = 40
 
 DAILY_SLOTS: List[str] = [
     f"{hour:02d}:00"
@@ -31,6 +39,84 @@ DAILY_SLOTS: List[str] = [
         int(LAST_SLOT_START.split(":")[0]) + 1,
     )
 ]
+
+
+def now_pkt() -> datetime:
+    """Return the current datetime localized to Asia/Karachi (PKT)."""
+    return datetime.now(PKT_ZONE)
+
+
+def today_pkt() -> date:
+    """Return today's calendar date in Asia/Karachi (PKT)."""
+    return now_pkt().date()
+
+
+def max_booking_date(reference_today: Optional[date] = None) -> date:
+    """Return the maximum bookable date (inclusive): today_pkt() + BOOKING_WINDOW_DAYS."""
+    base = reference_today if reference_today is not None else today_pkt()
+    return base + timedelta(days=BOOKING_WINDOW_DAYS)
+
+
+@dataclass(frozen=True)
+class DateValidationResult:
+    """Structured result from validate_booking_date."""
+
+    status: str  # "ok" | "past" | "too_far"
+    max_date: str
+    message: Optional[str] = None
+
+
+def validate_booking_date(
+    d: date, reference_today: Optional[date] = None
+) -> DateValidationResult:
+    """Validate that date d falls within [today_pkt(), max_booking_date()] inclusive."""
+    base = reference_today if reference_today is not None else today_pkt()
+    max_d = max_booking_date(reference_today=base)
+    max_iso = max_d.isoformat()
+
+    if d < base:
+        return DateValidationResult(
+            status="past",
+            max_date=max_iso,
+            message="That date has already passed. Please choose today or a future date.",
+        )
+    if d > max_d:
+        return DateValidationResult(
+            status="too_far",
+            max_date=max_iso,
+            message=(
+                f"Appointments can only be booked up to {BOOKING_WINDOW_DAYS} days in advance, "
+                f"until {max_iso}. Please choose an earlier date."
+            ),
+        )
+    return DateValidationResult(status="ok", max_date=max_iso)
+
+
+EMAIL_TYPO_DOMAINS: Dict[str, str] = {
+    "gnail.com": "gmail.com",
+    "gmial.com": "gmail.com",
+    "gamil.com": "gmail.com",
+    "gmal.com": "gmail.com",
+    "gmail.co": "gmail.com",
+    "gmail.con": "gmail.com",
+    "yaho.com": "yahoo.com",
+    "yahooo.com": "yahoo.com",
+    "outlok.com": "outlook.com",
+    "outllook.com": "outlook.com",
+    "hotmial.com": "hotmail.com",
+}
+
+
+def suggest_email_typo(email: str) -> Optional[str]:
+    """Return suggested corrected email if domain is a common typo, else None."""
+    clean = (email or "").strip().lower()
+    if "@" not in clean:
+        return None
+    local, domain = clean.rsplit("@", 1)
+    corrected = EMAIL_TYPO_DOMAINS.get(domain)
+    if not corrected:
+        return None
+    return f"{local}@{corrected}"
 
 _E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
 

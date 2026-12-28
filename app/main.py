@@ -29,6 +29,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.agent import Agent
+from app.validation import BOOKING_WINDOW_DAYS, max_booking_date, today_pkt
 from app.database import (
     create_security_event,
     get_admin_stats,
@@ -233,6 +234,17 @@ async def health_check(request: Request):
         },
         degraded=degraded,
     )
+
+
+@app.get("/config")
+async def get_public_config():
+    """Public booking window configuration (PKT dates, no secrets)."""
+    return {
+        "booking_window_days": BOOKING_WINDOW_DAYS,
+        "min_date": today_pkt().isoformat(),
+        "max_date": max_booking_date().isoformat(),
+        "timezone": "PKT",
+    }
 
 
 @app.get("/slots/{date}")

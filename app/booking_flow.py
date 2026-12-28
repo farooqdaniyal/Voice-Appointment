@@ -38,6 +38,7 @@ from app.validation import (
     _TIME_BAJE_RE as _VAL_TIME_BAJE_RE,
     normalize_phone as strict_normalize_phone,
     parse_time,
+    suggest_email_typo,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,14 +49,10 @@ INVALID_PHONE_MSG = (
     "and the country code."
 )
 
-# Typo domain suggestions aligned with app/notifications.py
-TYPO_DOMAIN_SUGGESTIONS: Dict[str, str] = {
-    "gmial.com": "gmail.com",
-    "gamil.com": "gmail.com",
-    "yaho.com": "yahoo.com",
-    "gmail.con": "gmail.com",
-    "hotmial.com": "hotmail.com",
-}
+_CONFIRM_TYPED_EMAIL_RE = re.compile(
+    r"\b(?:keep|typed|original|first|mine|my\s+email|as\s+is|confirm\s+(?:the\s+)?(?:one|typed|it)|no|nope|nahi|correct|same)\b",
+    re.IGNORECASE,
+)
 
 FIELD_ORDER: Tuple[str, ...] = ("name", "service", "date", "time", "phone", "email")
 
@@ -247,6 +244,8 @@ class BookingState:
     awaiting_edit_field_choice: bool = False
     pushback_fields: Set[str] = field(default_factory=set)
     invalid_phone_attempts: int = 0
+    pending_email_typed: Optional[str] = None
+    pending_email_suggested: Optional[str] = None
     last_active: float = field(default_factory=_time.time)
 
     def missing_fields(self) -> List[str]:
@@ -355,14 +354,15 @@ def extract_date(text: str) -> Tuple[Optional[str], Optional[str], bool]:
 
         target_year = int(year_str) if year_str else today_pkt.year
         try:
-            candidate_iso = date(target_year, month_num, day_num).strftime("%Y-%m-%d")
+            cand_date = date(target_year, month_num, day_num)
+            if not year_str and cand_date < today_pkt:
+                cand_date = date(today_pkt.year + 1, month_num, day_num)
+            candidate_iso = cand_date.strftime("%Y-%m-%d")
         except ValueError:
             return None, "That calendar date does not exist. Please provide a valid date.", True
 
     validated = parse_and_validate_date(candidate_iso)
     if isinstance(validated, str):
-        if "past date" in validated.lower():
-            return None, "That is a past date. Please choose today or a future date.", True
         return None, validated, True
     return candidate_iso, None, True
 
@@ -462,7 +462,7 @@ def _normalize_spoken_email(text: str) -> str:
 
 def extract_email(text: str, allow_spoken: bool = False) -> Tuple[Optional[str], Optional[str], bool]:
     """
-    Extract and validate an email address, rejecting known typo domains.
+    Extract and validate an email address.
     Returns (email_lower, error_message, attempted_email_parse).
     """
     raw = (text or "").strip()
@@ -473,14 +473,6 @@ def extract_email(text: str, allow_spoken: bool = False) -> Tuple[Optional[str],
     m = _EMAIL_RE.search(candidate_source)
     if m:
         candidate = m.group(0).strip().lower()
-        _, domain = candidate.rsplit("@", 1)
-        if domain in TYPO_DOMAIN_SUGGESTIONS:
-            suggested = TYPO_DOMAIN_SUGGESTIONS[domain]
-            return (
-                None,
-                f"That email domain looks like a typo (did you mean {suggested} instead of {domain}?). Please re-enter your email address.",
-                True,
-            )
         if len(candidate) <= 254 and is_valid_email(candidate):
             return candidate, None, True
         return None, "Invalid email address format. Please provide a valid email address (for example, name@example.com).", True
@@ -609,6 +601,8 @@ class BookingFlowManager:
         state.awaiting_edit_field_choice = False
         state.pushback_fields.clear()
         state.invalid_phone_attempts = 0
+        state.pending_email_typed = None
+        state.pending_email_suggested = None
 
     def reset_state(self, session_id: str) -> None:
         """Clear booking state for session_id."""
@@ -750,6 +744,16 @@ class BookingFlowManager:
         if email_val is not None:
             info["extracted_any"] = True
             if state.email is None or is_change:
+                suggested = suggest_email_typo(email_val)
+                if suggested is not None:
+                    state.pending_email_typed = email_val
+                    state.pending_email_suggested = suggested
+                    state.expected_field = "email"
+                    return (
+                        f"Did you mean {suggested}? Reply yes to use it, or confirm the one you typed.",
+                        info,
+                        remainder,
+                    )
                 state.email = email_val
             remainder = _EMAIL_RE.sub(" ", remainder)
 
@@ -1237,6 +1241,23 @@ class BookingFlowManager:
                 pb = self._handle_pushback(clean_text, state)
                 if pb is not None:
                     return pb
+
+            # 3d. Handle pending email typo confirmation (asks once, never loops)
+            if state.pending_email_typed and state.pending_email_suggested:
+                typed_email = state.pending_email_typed
+                suggested_email = state.pending_email_suggested
+                state.pending_email_typed = None
+                state.pending_email_suggested = None
+
+                if _CONFIRM_YES_RE.match(_strip_fillers(clean_text)) or clean_text.strip().lower() == suggested_email:
+                    state.email = suggested_email
+                    return self.next_step(state)
+                if clean_text.strip().lower() == typed_email or (
+                    _CONFIRM_TYPED_EMAIL_RE.search(clean_text) and "@" not in clean_text
+                ):
+                    state.email = typed_email
+                    return self.next_step(state)
+                # Otherwise fall through so a newly typed email is extracted and validated normally
 
             # 4. Handle availability questions deterministically without overwriting stored date
             if _is_availability_question(clean_text):

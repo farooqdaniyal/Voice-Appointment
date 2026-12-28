@@ -365,7 +365,7 @@ def test_slots_past_date_returns_error_shape(test_setup):
     body = resp.json()
     assert body["success"] is False
     assert body["data"] is None
-    assert "past date" in body["message"].lower()
+    assert "already passed" in body["message"].lower() or "past date" in body["message"].lower()
 
 
 def test_frontend_slot_logic_distinguishes_populated_empty_and_error():
@@ -951,3 +951,23 @@ def test_frontend_check_slots_handoff_contract():
     assert "grid-template-columns: repeat(5, minmax(0, 1fr))" in style_css
     assert "grid-template-columns: repeat(2, minmax(0, 1fr))" in style_css
     assert "color: #1E293B" in style_css
+
+
+def test_config_and_slots_out_of_40_day_window(test_setup):
+    """GET /config exposes booking_window_days + PKT min/max dates; /slots/{date} rejects >40 days."""
+    from app.validation import BOOKING_WINDOW_DAYS, max_booking_date, today_pkt
+
+    client, _, _ = test_setup
+    cfg = client.get("/config")
+    assert cfg.status_code == 200
+    body = cfg.json()
+    assert body["booking_window_days"] == BOOKING_WINDOW_DAYS
+    assert body["min_date"] == today_pkt().isoformat()
+    assert body["max_date"] == max_booking_date().isoformat()
+
+    over = (max_booking_date() + timedelta(days=1)).isoformat()
+    r_over = client.get(f"/slots/{over}")
+    assert r_over.status_code == 200
+    d_over = r_over.json()
+    assert d_over["success"] is False
+    assert max_booking_date().isoformat() in d_over["message"]
