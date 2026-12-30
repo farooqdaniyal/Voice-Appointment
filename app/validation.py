@@ -105,6 +105,7 @@ EMAIL_TYPO_DOMAINS: Dict[str, str] = {
     "gmial.com": "gmail.com",
     "gamil.com": "gmail.com",
     "gmal.com": "gmail.com",
+    "gmai.com": "gmail.com",
     "gmail.co": "gmail.com",
     "gmail.con": "gmail.com",
     "yaho.com": "yahoo.com",
@@ -112,6 +113,7 @@ EMAIL_TYPO_DOMAINS: Dict[str, str] = {
     "outlok.com": "outlook.com",
     "outllook.com": "outlook.com",
     "hotmial.com": "hotmail.com",
+    "hotmal.com": "hotmail.com",
 }
 
 

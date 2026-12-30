@@ -15,6 +15,7 @@ import time as _time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from app.tools import (
+    BOOKING_WINDOW_DAYS,
     BUSINESS_END,
     BUSINESS_START,
     DAILY_SLOTS,
@@ -488,7 +489,9 @@ def extract_date(text: str) -> Tuple[Optional[str], Optional[str], bool]:
         try:
             cand_date = date(target_year, month_num, day_num)
             if not year_str and cand_date < today_pkt:
-                cand_date = date(today_pkt.year + 1, month_num, day_num)
+                next_year_date = date(today_pkt.year + 1, month_num, day_num)
+                if next_year_date <= today_pkt + timedelta(days=BOOKING_WINDOW_DAYS):
+                    cand_date = next_year_date
             candidate_iso = cand_date.strftime("%Y-%m-%d")
         except ValueError:
             return None, "That calendar date does not exist. Please provide a valid date.", True

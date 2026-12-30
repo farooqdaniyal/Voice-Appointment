@@ -4036,3 +4036,49 @@ def test_invalid_phone_and_email_5_attempt_cap_preserves_fields(temp_db):
     assert snap_e.phone == "+923000000000"
     assert "start over" in r5_e["reply"].lower()
     assert "human" in r5_e["reply"].lower()
+
+
+def test_recent_past_day_month_reports_past_not_next_year_window(temp_db):
+    """Entering yesterday as '<day> <month>' returns past-date error instead of rolling to next year."""
+    from app.tools import get_now_pkt
+
+    yesterday = get_now_pkt().date() - timedelta(days=1)
+    yesterday_dm = yesterday.strftime("%d %b").lstrip("0").lower()
+
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-past-dm"
+    agent.handle_message(sid, "Book Appointment")
+    agent.handle_message(sid, "RAG Systems")
+
+    r_past = agent.handle_message(sid, yesterday_dm)
+    assert "already passed" in r_past["reply"].lower()
+    assert "40 days" not in r_past["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "date"
+
+
+def test_email_typo_gmai_prompts_confirmation_before_summary(temp_db):
+    """Entering user@gmai.com prompts 'Did you mean ...@gmail.com?' instead of going straight to final confirmation."""
+    from app.tools import get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-typo-gmai"
+
+    agent.handle_message(sid, "Book Appointment")
+    agent.handle_message(sid, "RAG Systems")
+    agent.handle_message(sid, d1)
+    agent.handle_message(sid, "4:00 PM")
+    agent.handle_message(sid, "Test User")
+    agent.handle_message(sid, "03000000000")
+
+    r_typo = agent.handle_message(sid, "testuser@gmai.com")
+    assert "did you mean testuser@gmail.com?" in r_typo["reply"].lower()
+    snap = agent.booking_flow.get_state_snapshot(sid)
+    assert snap.expected_field == "email"
+    assert snap.pending_confirmation is False
+
+    r_confirm_typo = agent.handle_message(sid, "yes")
+    snap_after = agent.booking_flow.get_state_snapshot(sid)
+    assert snap_after.email == "testuser@gmail.com"
+    assert snap_after.pending_confirmation is True
+    assert "testuser@gmail.com" in r_confirm_typo["reply"].lower()
