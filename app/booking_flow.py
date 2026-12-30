@@ -631,6 +631,7 @@ class BookingFlowManager:
         snap = self.get_state_snapshot(session_id)
         if not snap or not snap.active:
             return {
+                "mode": "book",
                 "step": "idle",
                 "service": None,
                 "date": None,
@@ -643,6 +644,7 @@ class BookingFlowManager:
             }
         step = "confirm" if snap.pending_confirmation else (snap.expected_field or "service")
         return {
+            "mode": "book",
             "step": step,
             "service": snap.service,
             "date": snap.date,

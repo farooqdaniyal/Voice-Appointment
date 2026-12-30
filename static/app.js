@@ -69,12 +69,20 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Summary panel refs
   const userPillName = document.getElementById("userPillName");
+  const summaryHeaderTitle = document.getElementById("summaryHeaderTitle");
+  const summaryHeaderSub = document.getElementById("summaryHeaderSub");
   const summaryStepper = document.getElementById("summaryStepper");
   const summaryServiceName = document.getElementById("summaryServiceName");
   const summaryServiceDesc = document.getElementById("summaryServiceDesc");
   const summaryName = document.getElementById("summaryName");
+  const summaryDateLabel = document.getElementById("summaryDateLabel");
   const summaryDate = document.getElementById("summaryDate");
+  const summaryTimeLabel = document.getElementById("summaryTimeLabel");
   const summaryTime = document.getElementById("summaryTime");
+  const summaryNewDateRow = document.getElementById("summaryNewDateRow");
+  const summaryNewDate = document.getElementById("summaryNewDate");
+  const summaryNewTimeRow = document.getElementById("summaryNewTimeRow");
+  const summaryNewTime = document.getElementById("summaryNewTime");
   const summaryPhone = document.getElementById("summaryPhone");
   const summaryEmail = document.getElementById("summaryEmail");
   const summaryConfirmBtn = document.getElementById("summaryConfirmBtn");
@@ -433,8 +441,25 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function updateBookingSummaryPanel(bs) {
     const state = bs || {};
+    const stepStr = String(state.step || "idle").toLowerCase();
+    const isIdle = stepStr === "idle";
+    const mode = isIdle ? "book" : String(state.mode || "book").toLowerCase();
+    const isModify = mode === "reschedule" || mode === "cancel";
+
     const hasName = Boolean(state.name);
     if (userPillName) userPillName.textContent = hasName ? String(state.name) : "Guest";
+
+    if (summaryHeaderTitle) {
+      summaryHeaderTitle.textContent =
+        mode === "reschedule"
+          ? "Reschedule appointment"
+          : mode === "cancel"
+            ? "Cancel appointment"
+            : "Booking Summary";
+    }
+    if (summaryHeaderSub) {
+      summaryHeaderSub.textContent = isModify ? "Verification & update" : "Live appointment progress";
+    }
 
     if (summaryServiceName) {
       summaryServiceName.textContent = state.service ? String(state.service) : "Waiting for you";
@@ -442,30 +467,52 @@ document.addEventListener("DOMContentLoaded", () => {
     if (summaryServiceDesc) {
       summaryServiceDesc.textContent = state.service
         ? getServiceDescription(state.service)
-        : "Choose a service to begin your booking.";
+        : isModify
+          ? "Verify your appointment to view details."
+          : "Choose a service to begin your booking.";
     }
+
+    if (summaryDateLabel) summaryDateLabel.textContent = isModify ? "Current date" : "Date";
+    if (summaryTimeLabel) summaryTimeLabel.textContent = isModify ? "Current time (PKT)" : "Time (PKT)";
+
+    if (summaryNewDateRow) summaryNewDateRow.style.display = mode === "reschedule" ? "flex" : "none";
+    if (summaryNewTimeRow) summaryNewTimeRow.style.display = mode === "reschedule" ? "flex" : "none";
 
     setSummaryField(summaryName, state.name);
     setSummaryField(summaryDate, state.date);
     setSummaryField(summaryTime, state.time_display || state.time_slot);
-    setSummaryField(summaryPhone, state.phone);
-    setSummaryField(summaryEmail, state.email);
+    setSummaryField(summaryNewDate, state.new_date);
+    setSummaryField(summaryNewTime, state.new_time_display || state.new_time_slot);
+    setSummaryField(summaryPhone, state.phone_masked || state.phone);
+    setSummaryField(summaryEmail, state.email_masked || state.email);
 
-    // 4-step stepper mapped explicitly from booking_state.step
-    const stepStr = String(state.step || "idle").toLowerCase();
+    // Mode-specific stepper
+    const stepLabels =
+      mode === "reschedule"
+        ? ["Find", "Verify", "New time", "Confirm"]
+        : mode === "cancel"
+          ? ["Find", "Verify", "Confirm"]
+          : ["Service", "Date & Time", "Contact", "Confirm"];
+
     let currentIdx = 0;
     let allDone = false;
     if (stepStr === "done") {
       allDone = true;
-      currentIdx = 4;
-    } else if (stepStr === "confirm" || stepStr === "confirmation") {
-      currentIdx = 3;
-    } else if (stepStr === "phone" || stepStr === "email") {
-      currentIdx = 2;
-    } else if (stepStr === "date" || stepStr === "time") {
-      currentIdx = 1;
+      currentIdx = stepLabels.length;
+    } else if (mode === "reschedule") {
+      if (stepStr === "confirm") currentIdx = 3;
+      else if (stepStr === "new_datetime") currentIdx = 2;
+      else if (stepStr === "verify") currentIdx = 1;
+      else currentIdx = 0;
+    } else if (mode === "cancel") {
+      if (stepStr === "confirm") currentIdx = 2;
+      else if (stepStr === "verify") currentIdx = 1;
+      else currentIdx = 0;
     } else {
-      currentIdx = 0;
+      if (stepStr === "confirm" || stepStr === "confirmation") currentIdx = 3;
+      else if (stepStr === "phone" || stepStr === "email") currentIdx = 2;
+      else if (stepStr === "date" || stepStr === "time") currentIdx = 1;
+      else currentIdx = 0;
     }
 
     if (stepStr === "name" || stepStr === "service") {
@@ -479,29 +526,60 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     if (summaryStepper) {
-      summaryStepper.querySelectorAll(".stepper-item").forEach((item, idx) => {
-        const circle = item.querySelector(".stepper-circle");
-        item.classList.remove("done", "active");
+      summaryStepper.style.gridTemplateColumns = `repeat(${stepLabels.length}, minmax(0, 1fr))`;
+      summaryStepper.textContent = "";
+      stepLabels.forEach((lbl, idx) => {
+        const item = document.createElement("div");
+        item.className = "stepper-item";
+        item.setAttribute("data-step-idx", String(idx));
+        const circle = document.createElement("span");
+        circle.className = "stepper-circle";
         if (allDone || idx < currentIdx) {
           item.classList.add("done");
-          if (circle) circle.textContent = "✓";
+          circle.textContent = "✓";
         } else {
-          if (circle) circle.textContent = String(idx + 1);
+          circle.textContent = String(idx + 1);
           if (idx === currentIdx) item.classList.add("active");
         }
+        const labelEl = document.createElement("span");
+        labelEl.className = "stepper-label";
+        labelEl.textContent = lbl;
+        item.appendChild(circle);
+        item.appendChild(labelEl);
+        summaryStepper.appendChild(item);
       });
     }
 
-    const allReady = Boolean(
-      state.pending_confirmation &&
-      state.name &&
-      state.service &&
-      state.date &&
-      state.time_slot &&
-      state.phone &&
-      state.email
-    );
+    let allReady = false;
+    if (mode === "reschedule") {
+      allReady = Boolean(
+        state.pending_confirmation &&
+        stepStr === "confirm" &&
+        state.reference_code &&
+        state.new_date &&
+        (state.new_time_slot || state.new_time_display)
+      );
+    } else if (mode === "cancel") {
+      allReady = Boolean(state.pending_confirmation && stepStr === "confirm" && state.reference_code);
+    } else {
+      allReady = Boolean(
+        state.pending_confirmation &&
+        state.name &&
+        state.service &&
+        state.date &&
+        state.time_slot &&
+        state.phone &&
+        state.email
+      );
+    }
+
     if (summaryConfirmBtn) {
+      summaryConfirmBtn.textContent =
+        mode === "reschedule"
+          ? "Confirm reschedule"
+          : mode === "cancel"
+            ? "Confirm cancellation"
+            : "Confirm Appointment";
       summaryConfirmBtn.disabled = !allReady || isConfirmSubmitting;
     }
   }

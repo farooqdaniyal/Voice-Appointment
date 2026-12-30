@@ -340,6 +340,7 @@ async def chat_endpoint(
             reply=lockout_reply,
             escalated=True,
             booking=None,
+            booking_state={"step": "idle", "pending_confirmation": False},
         )
 
     # 4. Agent Execution in Threadpool

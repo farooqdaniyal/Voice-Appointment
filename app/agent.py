@@ -1815,6 +1815,7 @@ class Agent:
         top_intent = detect_top_level_intent(raw_user_text or "")
         is_escape_phrase = bool(_BOOKING_ESCAPE_RE.search(raw_user_text or ""))
         was_booking_active = self.booking_flow.is_active(session_id)
+        was_modify_active = self.modify_flow.is_active(session_id)
         in_cancel_or_reschedule = bool(
             (self.modify_flow.is_active(session_id) and top_intent != "book")
             or (top_intent in ("reschedule", "cancel", "modify", "ref_code") and not is_escape_phrase)
@@ -2359,19 +2360,39 @@ class Agent:
         if ui_hint != "service_choice":
             ui_options = None
 
-        is_booking_turn = (
-            self.booking_flow.is_active(session_id)
-            or was_booking_active
+        booking_state_payload: Optional[Dict[str, Any]] = None
+        if self.booking_flow.is_active(session_id):
+            booking_state_payload = self.booking_flow.get_booking_state_dict(session_id)
+        elif self.modify_flow.is_active(session_id):
+            booking_state_payload = self.modify_flow.get_modify_state_dict(session_id)
+        elif routed_handler == "modify_flow" and booking_data is not None:
+            # Reschedule completion: emit step='done' once with masked details
+            booking_state_payload = {
+                "mode": "reschedule",
+                "step": "done",
+                "reference_code": booking_data.get("reference_code"),
+                "name": booking_data.get("customer_name"),
+                "service": booking_data.get("service_type"),
+                "date": booking_data.get("date"),
+                "time_slot": booking_data.get("time_slot"),
+                "time_display": booking_data.get("time_display") or format_slot_range(booking_data.get("time_slot", "")),
+                "new_date": booking_data.get("date"),
+                "new_time_slot": booking_data.get("time_slot"),
+                "new_time_display": booking_data.get("time_display") or format_slot_range(booking_data.get("time_slot", "")),
+                "phone_masked": booking_data.get("customer_phone_masked"),
+                "email_masked": booking_data.get("customer_email_masked"),
+                "pending_confirmation": False,
+            }
+        elif (
+            was_booking_active
+            or was_modify_active
             or booking_data is not None
+            or canceled_data is not None
             or action == "book_slot"
             or top_intent in ("book", "reschedule", "cancel", "modify", "ref_code")
             or is_escape_phrase
-        )
-        booking_state_payload = (
-            self.booking_flow.get_booking_state_dict(session_id)
-            if is_booking_turn
-            else None
-        )
+        ):
+            booking_state_payload = self.booking_flow.get_booking_state_dict(session_id)
 
         return {
             "reply": final_reply,

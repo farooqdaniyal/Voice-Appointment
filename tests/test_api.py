@@ -1093,3 +1093,125 @@ def test_booking_typo_entry_and_name_step_no_slot_picker_and_summary_updates(tes
     assert d2["slot_picker"] is None
     assert d2["booking_state"]["name"] == "farooq"
     assert d2["booking_state"]["step"] == "service"
+
+
+def test_modify_flow_booking_state_enumeration_safe_masked_and_resets(test_setup):
+    """
+    Verify reschedule/cancel booking_state:
+    - Before verification: NO name/service/date/time/phone/email.
+    - Unknown ref vs wrong verification: identical generic reply & identical booking_state shape.
+    - After verification: masked phone/email only, mode/step accurate, new_date/new_time_display shown, confirm->done.
+    - Lockout: no details returned even with right email afterwards.
+    - Cancel completion & flow switch return explicit step='idle'.
+    """
+    from app.agent import Agent
+    from app.security import verification_lockout
+    from app.tools import GENERIC_MISMATCH_MSG, book_appointment, get_now_pkt
+    from tests.test_agent import FakeGroqClient
+
+    client, _, db_path = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+
+    d1 = (get_now_pkt().date() + timedelta(days=3)).isoformat()
+    d2 = (get_now_pkt().date() + timedelta(days=4)).isoformat()
+
+    b1 = book_appointment("Modify User", "03001234567", "test@example.com", "RAG Systems", d1, "13:00", db_path=db_path)
+    ref1 = b1["data"]["reference_code"]
+    b2 = book_appointment("Cancel User", "03007654321", "cancel@example.com", "Custom AI Solutions", d1, "15:00", db_path=db_path)
+    ref2 = b2["data"]["reference_code"]
+
+    # 1. Reschedule before verification -> no PII/appointment details
+    r1 = client.post("/chat", json={"message": "I want to reschedule my appointment"})
+    sid = r1.json()["session_id"]
+    bs1 = r1.json()["booking_state"]
+    assert bs1["mode"] == "reschedule" and bs1["step"] == "reference"
+    for secret_k in ("name", "service", "date", "time_slot", "phone", "email", "phone_masked", "email_masked"):
+        assert bs1.get(secret_k) is None
+
+    r2 = client.post("/chat", json={"session_id": sid, "message": ref1})
+    bs2 = r2.json()["booking_state"]
+    assert bs2 == {"mode": "reschedule", "step": "verify", "reference_code": ref1, "pending_confirmation": False}
+
+    # Wrong verification vs unknown reference -> identical response and identical booking_state shape
+    r_wrong = client.post("/chat", json={"session_id": sid, "message": "wrong@example.com"})
+    assert r_wrong.json()["reply"] == GENERIC_MISMATCH_MSG
+    assert r_wrong.json()["booking_state"] == {"mode": "reschedule", "step": "verify", "reference_code": ref1, "pending_confirmation": False}
+
+    r_unk = client.post("/chat", json={"message": "I want to reschedule my appointment"})
+    sid_unk = r_unk.json()["session_id"]
+    client.post("/chat", json={"session_id": sid_unk, "message": "APT-ZZZZ99"})
+    r_unk_v = client.post("/chat", json={"session_id": sid_unk, "message": "wrong@example.com"})
+    assert r_unk_v.json()["reply"] == GENERIC_MISMATCH_MSG
+    assert set(r_unk_v.json()["booking_state"].keys()) == set(r_wrong.json()["booking_state"].keys())
+
+    # 2. Correct verification -> masked details present, raw PII absent
+    r3 = client.post("/chat", json={"session_id": sid, "message": "test@example.com"})
+    bs3 = r3.json()["booking_state"]
+    assert bs3["mode"] == "reschedule" and bs3["step"] == "new_datetime"
+    assert bs3["name"] == "Modify User"
+    assert bs3["service"] == "RAG Systems"
+    assert bs3["date"] == d1 and "1:00 PM" in bs3["time_display"]
+    assert "03001234567" not in str(bs3) and "+923001234567" not in str(bs3)
+    assert "test@example.com" not in str(bs3)
+    assert bs3["phone_masked"] and bs3["email_masked"]
+
+    # Pick new date & time -> new_date/new_time_display appear, step == "confirm"
+    client.post("/chat", json={"session_id": sid, "message": d2})
+    r4 = client.post("/chat", json={"session_id": sid, "message": "14:00"})
+    bs4 = r4.json()["booking_state"]
+    assert bs4["step"] == "confirm"
+    assert bs4["pending_confirmation"] is True
+    assert bs4["new_date"] == d2
+    assert "2:00 PM" in bs4["new_time_display"]
+
+    # Confirm -> step == "done" once, next turn starts clean
+    r5 = client.post("/chat", json={"session_id": sid, "message": "yes"})
+    bs5 = r5.json()["booking_state"]
+    assert bs5["mode"] == "reschedule" and bs5["step"] == "done"
+    assert bs5["pending_confirmation"] is False
+    r_after = client.post("/chat", json={"session_id": sid, "message": "I want to reschedule my appointment"})
+    assert r_after.json()["booking_state"]["step"] == "reference"
+
+    # 3. Cancel flow: verify -> confirm -> done/idle, never echoes canceled row
+    rc1 = client.post("/chat", json={"message": f"I want to cancel {ref2}"})
+    sid_c = rc1.json()["session_id"]
+    rc2 = client.post("/chat", json={"session_id": sid_c, "message": "cancel@example.com"})
+    bsc2 = rc2.json()["booking_state"]
+    assert bsc2["mode"] == "cancel" and bsc2["step"] == "confirm"
+    assert bsc2["name"] == "Cancel User"
+    assert "cancel@example.com" not in str(bsc2)
+    rc3 = client.post("/chat", json={"session_id": sid_c, "message": "yes"})
+    assert rc3.json()["booking_state"]["step"] == "idle"
+    assert "Cancel User" not in rc3.json()["reply"]
+
+    # 4. Lockout: after max failures, NO details returned even with right email
+    from app.security import rate_limiter
+    rate_limiter.ip_records.clear()
+    rate_limiter.session_records.clear()
+    rl0 = client.post("/chat", json={"message": f"I want to reschedule {ref1}"})
+    sid_l = rl0.json()["session_id"]
+    verification_lockout.reset_session(sid_l)
+    for _ in range(5):
+        client.post("/chat", json={"session_id": sid_l, "message": "wrong@example.com"})
+    rl_ok = client.post("/chat", json={"session_id": sid_l, "message": "test@example.com"})
+    bs_locked = rl_ok.json()["booking_state"]
+    assert bs_locked.get("name") is None
+    assert bs_locked.get("phone_masked") is None
+    assert bs_locked.get("email_masked") is None
+
+
+def test_frontend_modify_summary_contract():
+    """Verify static/app.js supports mode-aware summary titles, steppers, masked contacts, and confirm labels."""
+    root = Path(__file__).resolve().parent.parent
+    app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    index_html = (root / "static" / "index.html").read_text(encoding="utf-8")
+
+    assert 'id="summaryHeaderTitle"' in index_html
+    assert 'id="summaryNewDateRow"' in index_html
+    assert "Reschedule appointment" in app_js
+    assert "Cancel appointment" in app_js
+    assert "Confirm reschedule" in app_js
+    assert "Confirm cancellation" in app_js
+    assert "state.phone_masked || state.phone" in app_js
+    assert "state.email_masked || state.email" in app_js

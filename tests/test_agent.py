@@ -3638,7 +3638,9 @@ def test_booking_idempotent_reentry_and_normal_modify_answers_not_mistaken_for_i
     # Switch booking -> reschedule clears booking state
     r_mod = agent.handle_message(sid, "I want to reschedule my appointment")
     assert agent.booking_flow.is_active(sid) is False
-    assert r_mod["booking_state"]["step"] == "idle"
+    assert r_mod["booking_state"]["mode"] == "reschedule"
+    assert r_mod["booking_state"]["step"] == "reference"
+    assert r_mod["booking_state"].get("name") is None
     assert "reference code" in r_mod["reply"].lower()
 
     # Normal answers inside modify_flow (ref, email, date, time, yes) are NOT mistaken for new intent

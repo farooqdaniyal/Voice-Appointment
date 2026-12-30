@@ -33,6 +33,8 @@ from app.tools import (
     check_available_slots as tool_check_available_slots,
     format_slot_range,
     format_time_12h,
+    mask_email,
+    mask_phone,
     reschedule_appointment as tool_reschedule_appointment,
     verify_contact,
 )
@@ -179,6 +181,62 @@ class ModifyFlowManager:
             lock, state = entry
         with lock:
             return bool(state.active and state.verification_failed_active)
+
+    def get_modify_state_dict(self, session_id: str) -> Optional[Dict[str, Any]]:
+        """
+        Return enumeration-safe booking_state for an active reschedule/cancel flow.
+        Before verification passes, returns ONLY mode, step, and reference_code (no PII or DB fields).
+        After verification passes, returns masked phone/email and appointment details.
+        """
+        with self._manager_lock:
+            entry = self._sessions.get(session_id)
+            if not entry:
+                return None
+            lock, state = entry
+        with lock:
+            if not state.active:
+                return None
+            mode = state.action or "reschedule"
+            if not state.verified:
+                return {
+                    "mode": mode,
+                    "step": "verify" if state.reference_code else "reference",
+                    "reference_code": state.reference_code,
+                    "pending_confirmation": False,
+                }
+
+            apt = get_appointment_by_ref(state.reference_code) if state.reference_code else None
+            if not apt or apt.get("status") != "booked":
+                return {
+                    "mode": mode,
+                    "step": "verify",
+                    "reference_code": state.reference_code,
+                    "pending_confirmation": False,
+                }
+
+            if state.pending_confirmation:
+                step = "confirm"
+            elif mode == "reschedule":
+                step = "new_datetime"
+            else:
+                step = "confirm"
+
+            return {
+                "mode": mode,
+                "step": step,
+                "reference_code": state.reference_code,
+                "name": apt.get("customer_name"),
+                "service": apt.get("service_type"),
+                "date": apt.get("date"),
+                "time_slot": apt.get("time_slot"),
+                "time_display": format_slot_range(apt["time_slot"]) if apt.get("time_slot") else None,
+                "new_date": state.new_date,
+                "new_time_slot": state.new_time,
+                "new_time_display": format_slot_range(state.new_time) if state.new_time else None,
+                "phone_masked": mask_phone(apt.get("customer_phone", "")),
+                "email_masked": mask_email(apt.get("customer_email", "")),
+                "pending_confirmation": bool(state.pending_confirmation),
+            }
 
     def reset_state(self, session_id: str) -> None:
         with self._manager_lock:
