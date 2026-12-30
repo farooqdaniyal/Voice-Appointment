@@ -90,6 +90,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let selectedCheckDate = null;
   let isBookingHandoff = false;
   let isConfirmSubmitting = false;
+  let isSendingChat = false;
   let cachedBookingConfig = null;
   let calViewYear = null;
   let calViewMonth = null; // 0-indexed
@@ -294,8 +295,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   if (navManage) {
     navManage.addEventListener("click", async () => {
+      if (isSendingChat) return;
       setActiveNav(navManage);
       closeAllOverlays();
+      prepareFlowSwitchUI(qaReschedule);
       await sendMessage("I want to reschedule or cancel my appointment");
     });
   }
@@ -761,7 +764,8 @@ document.addEventListener("DOMContentLoaded", () => {
   // Send a text message through /chat
   // =========================================================================
   async function sendMessage(text, displayText, extraPayload) {
-    if (!text) return;
+    if (!text || isSendingChat) return;
+    isSendingChat = true;
 
     hideHero();
     appendMessage("user", displayText || text);
@@ -806,6 +810,7 @@ document.addEventListener("DOMContentLoaded", () => {
       showTyping(false);
       appendMessage("assistant", "Network connection lost. Please check your connection and try again.");
     } finally {
+      isSendingChat = false;
       setInputsLocked(false);
     }
   }
@@ -828,6 +833,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const pillButtons = Array.from(servicePills.querySelectorAll(".service-pill"));
     pillButtons.forEach((pill) => {
       pill.addEventListener("click", async (e) => {
+        if (isSendingChat) return;
         const targetPill = e.currentTarget || (e.target && e.target.closest(".service-pill"));
         if (!targetPill || targetPill.disabled) return;
         const serviceName = targetPill.getAttribute("data-service");
@@ -839,6 +845,7 @@ document.addEventListener("DOMContentLoaded", () => {
           btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
         });
 
+        prepareFlowSwitchUI(qaBook);
         await sendMessage(`I'd like to book an appointment for ${serviceName}.`);
       });
     });
@@ -847,20 +854,52 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================================
   // Quick-action pill handlers
   // =========================================================================
+  function setActiveQuickAction(activeBtn) {
+    [qaBook, qaSlots, qaReschedule, qaCancel].forEach((btn) => {
+      if (!btn) return;
+      const isSelected = btn === activeBtn;
+      btn.classList.toggle("active", isSelected);
+      btn.classList.toggle("qa-primary", isSelected);
+      btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+    });
+  }
+
+  function prepareFlowSwitchUI(activeBtn) {
+    setActiveQuickAction(activeBtn);
+    disableOlderChoiceCards();
+    if (chatMessages) {
+      chatMessages.querySelectorAll(".inline-service-card, .inline-time-card").forEach((card) => {
+        card.remove();
+      });
+    }
+    if (slotPicker && slotPicker.style.display !== "none") {
+      slotPicker.style.display = "none";
+      if (qaSlots) qaSlots.setAttribute("aria-expanded", "false");
+    }
+    resetSlotSelection();
+    updateBookingSummaryPanel(null);
+  }
+
   if (qaBook) {
     qaBook.addEventListener("click", async () => {
+      if (isSendingChat) return;
+      prepareFlowSwitchUI(qaBook);
       await sendMessage("I want to book an appointment");
     });
   }
 
   if (qaCancel) {
     qaCancel.addEventListener("click", async () => {
+      if (isSendingChat) return;
+      prepareFlowSwitchUI(qaCancel);
       await sendMessage("I want to cancel my appointment");
     });
   }
 
   if (qaReschedule) {
     qaReschedule.addEventListener("click", async () => {
+      if (isSendingChat) return;
+      prepareFlowSwitchUI(qaReschedule);
       await sendMessage("I want to reschedule my appointment");
     });
   }

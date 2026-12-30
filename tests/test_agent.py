@@ -1922,16 +1922,19 @@ def test_booking_succeeded_then_outage_returns_deterministic_confirmation(temp_d
 
 def test_reschedule_summary_does_not_append_phone_question(temp_db):
     """During reschedule flow, summary with yes/no must not append a phone/email question."""
+    from app.tools import get_now_pkt
+
+    d_future = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
     client = FakeGroqClient([
         FakeCompletionResponse(content="Thank you. What new date and time would you like?"),
         FakeCompletionResponse(
-            content="Your appointment will be moved to Saturday, 2026-12-26 at 2:00 PM PKT. Please confirm (yes/no)."
+            content=f"Your appointment will be moved to {d_future} at 2:00 PM PKT. Please confirm (yes/no)."
         ),
     ])
     agent = Agent(client=client)
 
     agent.handle_message("sess-resched-sum", "I want to reschedule APT-H7K9X2, my email is customer@example.com")
-    res = agent.handle_message("sess-resched-sum", "2026-12-26 at 2:00 PM")
+    res = agent.handle_message("sess-resched-sum", f"{d_future} at 2:00 PM")
 
     assert "please confirm (yes/no)" in res["reply"].lower()
     assert "phone" not in res["reply"].lower()
@@ -3523,6 +3526,137 @@ def test_email_typo_confirmation_accepts_suggestion_typed_and_new_email_without_
     r_norm = agent.handle_message(sid3, "zara@gmail.com")
     assert "did you mean" not in r_norm["reply"].lower()
     assert "please confirm (yes/no)." in r_norm["reply"].lower()
+
+
+def test_switch_from_modify_flow_substeps_to_booking_and_back_preserves_lockout(temp_db):
+    """
+    Switching from reschedule/cancel (at ref, verification, new date/time, or yes/no confirm)
+    to booking clears modify state without DB changes, resets ui_hint/booking_state,
+    does NOT carry over verified flag, and NEVER resets verification lockout.
+    """
+    from app.database import get_appointment_by_ref
+    from app.security import verification_lockout
+    from app.tools import book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=2)).strftime("%Y-%m-%d")
+    d2 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    booked = book_appointment(
+        "Switch User",
+        "03000000000",
+        "test@example.com",
+        "RAG Systems",
+        d1,
+        "13:00",
+        db_path=temp_db,
+    )
+    ref = booked["data"]["reference_code"]
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+
+    # 1. Switch from awaiting reference code -> Book Appointment
+    sid1 = "sess-switch-ref"
+    r_ask_ref = agent.handle_message(sid1, "I want to reschedule my appointment")
+    assert "reference code" in r_ask_ref["reply"].lower()
+    r_book1 = agent.handle_message(sid1, "I want to book an appointment")
+    assert "full name" in r_book1["reply"].lower()
+    assert "reference code" not in r_book1["reply"].lower()
+    assert agent.modify_flow.is_active(sid1) is False
+    assert r_book1["ui_hint"] is None
+    assert r_book1["booking_state"]["step"] == "name"
+
+    # 2. Switch from awaiting verification -> Book Appointment
+    sid2 = "sess-switch-verify"
+    agent.handle_message(sid2, f"I want to cancel {ref}")
+    r_book2 = agent.handle_message(sid2, "Book Appointment")
+    assert "full name" in r_book2["reply"].lower()
+    assert agent.modify_flow.is_active(sid2) is False
+    assert get_appointment_by_ref(ref, db_path=temp_db)["status"] == "booked"
+
+    # 3. Switch from awaiting new date/time AND from pending yes/no confirm (reschedule & cancel)
+    sid3 = "sess-switch-confirm"
+    agent.handle_message(sid3, f"reschedule {ref}")
+    agent.handle_message(sid3, "test@example.com")  # verified
+    agent.handle_message(sid3, d2)
+    r_sum = agent.handle_message(sid3, "14:00")
+    assert "reply yes to confirm" in r_sum["reply"].lower()
+
+    # Switching at pending_confirmation must NOT confirm reschedule in DB
+    r_sw = agent.handle_message(sid3, "I want to book an appointment")
+    assert "full name" in r_sw["reply"].lower()
+    apt_after = get_appointment_by_ref(ref, db_path=temp_db)
+    assert apt_after["date"] == d1 and apt_after["time_slot"] == "13:00"
+    assert agent.modify_flow.is_active(sid3) is False
+
+    # Verified flag must NOT carry over when switching back to reschedule
+    r_re_enter = agent.handle_message(sid3, "I want to reschedule my appointment")
+    assert "reference code" in r_re_enter["reply"].lower()
+
+    # Cancel pending confirmation -> switch to booking must NOT cancel in DB
+    sid4 = "sess-switch-cancel-confirm"
+    agent.handle_message(sid4, f"cancel {ref}")
+    r_csum = agent.handle_message(sid4, "test@example.com")
+    assert "reply yes to confirm" in r_csum["reply"].lower()
+    r_cbook = agent.handle_message(sid4, "I want to book an appointment")
+    assert "full name" in r_cbook["reply"].lower()
+    assert get_appointment_by_ref(ref, db_path=temp_db)["status"] == "booked"
+
+    # 4. Lockout persists across flow switches
+    sid5 = "sess-switch-lockout"
+    verification_lockout.reset_session(sid5)
+    agent.handle_message(sid5, f"reschedule {ref}")
+    for _ in range(5):
+        agent.handle_message(sid5, "wrong@example.com")
+    assert verification_lockout.is_locked(sid5, "127.0.0.1")[0] is True
+    # Switch to booking and back to reschedule -> STILL locked
+    agent.handle_message(sid5, "I want to book an appointment")
+    agent.handle_message(sid5, f"reschedule {ref}")
+    r_still_locked = agent.handle_message(sid5, "test@example.com")
+    assert verification_lockout.is_locked(sid5, "127.0.0.1")[0] is True
+    assert "locked" in r_still_locked["reply"].lower() or "too many" in r_still_locked["reply"].lower() or "unable" in r_still_locked["reply"].lower()
+
+
+def test_booking_idempotent_reentry_and_normal_modify_answers_not_mistaken_for_intent(temp_db):
+    """Inside booking, repeated booking intent keeps fields; inside modify, normal answers stay in modify."""
+    from app.tools import book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=2)).strftime("%Y-%m-%d")
+    d2 = (get_now_pkt() + timedelta(days=3)).strftime("%Y-%m-%d")
+    b = book_appointment("Mod User", "03000000000", "test@example.com", "RAG Systems", d1, "13:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-idempotent-and-normal"
+
+    # Inside booking: repeating booking intent keeps name
+    agent.handle_message(sid, "I want to book an appointment")
+    agent.handle_message(sid, "Hina Tariq")
+    r_rep = agent.handle_message(sid, "I'd like to book an appointment for RAG Systems.")
+    assert agent.booking_flow.get_state_snapshot(sid).name == "Hina Tariq"
+    assert agent.booking_flow.get_state_snapshot(sid).service == "RAG Systems"
+    assert "date" in r_rep["reply"].lower()
+
+    # Switch booking -> reschedule clears booking state
+    r_mod = agent.handle_message(sid, "I want to reschedule my appointment")
+    assert agent.booking_flow.is_active(sid) is False
+    assert r_mod["booking_state"]["step"] == "idle"
+    assert "reference code" in r_mod["reply"].lower()
+
+    # Normal answers inside modify_flow (ref, email, date, time, yes) are NOT mistaken for new intent
+    assert "phone" in agent.handle_message(sid, ref)["reply"].lower()
+    assert "date" in agent.handle_message(sid, "test@example.com")["reply"].lower()
+    assert "time" in agent.handle_message(sid, d2)["reply"].lower()
+    assert "reply yes to confirm" in agent.handle_message(sid, "14:00")["reply"].lower()
+    r_done = agent.handle_message(sid, "yes")
+    assert "rescheduled" in r_done["reply"].lower() or "2:00 pm" in r_done["reply"].lower()
+
+
+def test_frontend_flow_switch_cleanup_contract():
+    """Verify static/app.js removes older cards, resets Booking Summary, and marks clicked tab active."""
+    app_js = Path("static/app.js").read_text(encoding="utf-8")
+    assert "function prepareFlowSwitchUI(activeBtn)" in app_js
+    assert 'btn.setAttribute("aria-pressed"' in app_js
+    assert "updateBookingSummaryPanel(null)" in app_js
+    assert ".inline-service-card, .inline-time-card" in app_js
 
 
 @pytest.mark.parametrize(

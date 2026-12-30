@@ -149,6 +149,48 @@ _AVAILABILITY_Q_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EXPLICIT_BOOK_MESSAGES = frozenset({
+    "book appointment",
+    "i want to book an appointment",
+    "i'd like to book an appointment",
+    "booking karni hai",
+})
+_EXPLICIT_RESCHEDULE_MESSAGES = frozenset({
+    "reschedule",
+    "i want to reschedule my appointment",
+    "i want to reschedule or cancel my appointment",
+})
+_EXPLICIT_CANCEL_MESSAGES = frozenset({
+    "cancel appointment",
+    "i want to cancel my appointment",
+})
+
+
+def detect_top_level_intent(text: str) -> Optional[str]:
+    """
+    Detect an explicit top-level flow intent ('book' | 'reschedule' | 'cancel' | 'modify' | 'ref_code').
+    Returns None for normal field answers (names, emails, yes/no, times, etc.).
+    """
+    clean = _strip_fillers(text or "")
+    if not clean:
+        return None
+    low = clean.lower().rstrip(".!? ")
+    if low in _EXPLICIT_BOOK_MESSAGES:
+        return "book"
+    if low in _EXPLICIT_RESCHEDULE_MESSAGES:
+        return "reschedule"
+    if low in _EXPLICIT_CANCEL_MESSAGES:
+        return "cancel"
+    if _RESCHEDULE_OR_CANCEL_RE.search(clean) and not _ESCAPE_RE.search(clean):
+        if re.search(r"\bAPT-[A-Z0-9]{4,}\b", clean, re.IGNORECASE) and not re.search(
+            r"\b(?:reschedul\w*|cancel|mansookh|tabdeel\w*|badal\w*)\b", clean, re.IGNORECASE
+        ):
+            return "ref_code"
+        return "modify"
+    if _BOOKING_INTENT_RE.search(clean) and not _RESCHEDULE_OR_CANCEL_RE.search(clean):
+        return "book"
+    return None
+
 
 def _is_availability_question(text: str) -> bool:
     """Return True when user is asking which slots/times are available."""

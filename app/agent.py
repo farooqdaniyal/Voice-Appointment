@@ -30,7 +30,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from dotenv import load_dotenv
 
-from app.booking_flow import _ESCAPE_RE as _BOOKING_ESCAPE_RE, BookingFlowManager, prompt_for_field
+from app.booking_flow import (
+    _ESCAPE_RE as _BOOKING_ESCAPE_RE,
+    BookingFlowManager,
+    detect_top_level_intent,
+    prompt_for_field,
+)
 from app.database import create_call_log
 from app.modify_flow import ModifyFlowManager
 from app.tools import (
@@ -1807,18 +1812,12 @@ class Agent:
         ui_options: Optional[List[str]] = None
         slot_picker: Optional[Dict[str, Any]] = None
 
-        # Deterministic path: user cannot verify phone/email during cancel or reschedule
-        in_cancel_or_reschedule = bool(
-            _CANCEL_OR_RESCHEDULE_RE.search(raw_user_text or "")
-            or any(
-                _CANCEL_OR_RESCHEDULE_RE.search(str(m.get("content", "")))
-                for m in session_history
-                if m.get("role") in ("user", "assistant")
-            )
-        )
+        top_intent = detect_top_level_intent(raw_user_text or "")
         is_escape_phrase = bool(_BOOKING_ESCAPE_RE.search(raw_user_text or ""))
-        if _CANCEL_OR_RESCHEDULE_RE.search(raw_user_text or "") and not is_escape_phrase and self.booking_flow.is_active(session_id):
-            self.booking_flow.reset_state(session_id)
+        in_cancel_or_reschedule = bool(
+            (self.modify_flow.is_active(session_id) and top_intent != "book")
+            or (top_intent in ("reschedule", "cancel", "modify", "ref_code") and not is_escape_phrase)
+        )
 
         if action == "book_slot":
             self.modify_flow.reset_state(session_id)
@@ -1835,7 +1834,71 @@ class Agent:
             ui_options = flow_res.options
             slot_picker = flow_res.slot_picker
             turn_messages.append({"role": "assistant", "content": final_reply})
-        elif in_cancel_or_reschedule and _user_cannot_verify(raw_user_text):
+        elif top_intent == "book" and not self.booking_flow.is_active(session_id):
+            # Explicit switch to booking from modify_flow or idle: clear modify state (never lockout), start fresh
+            self.modify_flow.reset_state(session_id)
+            self.booking_flow.reset_state(session_id)
+            self._set_session_meta(session_id, None, False)
+            flow_res = self.booking_flow.handle_turn(
+                session_id,
+                normalized_user_text,
+                confirmation_reply_builder=lambda d: self._build_deterministic_tool_reply(d, None) or "",
+            )
+            if flow_res.handled:
+                routed_handler = "booking_flow"
+                handled_by_booking_flow = True
+                final_reply = flow_res.reply or ""
+                booking_data = flow_res.booking_data
+                executed_tool_calls.extend(flow_res.tool_calls)
+                keep_pending_confirmation = flow_res.pending_confirmation
+                ui_hint = flow_res.ui_hint
+                ui_options = flow_res.options
+                slot_picker = flow_res.slot_picker
+                turn_messages.append({"role": "assistant", "content": final_reply})
+        elif top_intent in ("reschedule", "cancel", "modify", "ref_code") and not is_escape_phrase:
+            if self.booking_flow.is_active(session_id):
+                # Symmetric switch: booking -> modify clears booking AND any stale modify state (never lockout)
+                self.booking_flow.reset_state(session_id)
+                self.modify_flow.reset_state(session_id)
+                self._set_session_meta(session_id, None, False)
+            elif top_intent in ("reschedule", "cancel") and self.modify_flow.is_active(session_id):
+                # Explicit switch between reschedule and cancel starts fresh modify state (never lockout)
+                self.modify_flow.reset_state(session_id)
+                self._set_session_meta(session_id, None, False)
+
+            if _user_cannot_verify(raw_user_text):
+                routed_handler = "deterministic"
+                self.booking_flow.reset_state(session_id)
+                self.modify_flow.reset_state(session_id)
+                turn_escalated = True
+                escalation_reason = (
+                    "Customer unable to provide phone or email verification for cancellation/rescheduling"
+                )
+                final_reply = UNVERIFIED_ESCALATION_REPLY
+                turn_messages.append({"role": "assistant", "content": final_reply})
+            elif not _user_explicitly_requested_human(raw_user_text):
+                mod_res = self.modify_flow.handle_turn(
+                    session_id,
+                    normalized_user_text,
+                    reschedule_reply_builder=lambda d: self._build_deterministic_tool_reply(d, None) or "",
+                )
+                if mod_res.handled:
+                    routed_handler = "modify_flow"
+                    handled_by_booking_flow = True
+                    final_reply = mod_res.reply or ""
+                    booking_data = mod_res.booking_data
+                    canceled_data = mod_res.canceled_data
+                    executed_tool_calls.extend(mod_res.tool_calls)
+                    keep_pending_confirmation = mod_res.pending_confirmation
+                    verification_failed_in_turn = mod_res.verification_failed_active
+                    ui_hint = mod_res.ui_hint
+                    slot_picker = mod_res.slot_picker
+                    turn_messages.append({"role": "assistant", "content": final_reply})
+        elif (self.modify_flow.is_active(session_id) or any(
+            _CANCEL_OR_RESCHEDULE_RE.search(str(m.get("content", "")))
+            for m in session_history
+            if m.get("role") in ("user", "assistant")
+        )) and _user_cannot_verify(raw_user_text) and not self.booking_flow.is_active(session_id):
             routed_handler = "deterministic"
             self.booking_flow.reset_state(session_id)
             self.modify_flow.reset_state(session_id)
@@ -1847,7 +1910,7 @@ class Agent:
             turn_messages.append({"role": "assistant", "content": final_reply})
         elif _user_explicitly_requested_human(raw_user_text):
             pass
-        elif (in_cancel_or_reschedule or self.modify_flow.is_active(session_id)) and not self.booking_flow.is_active(session_id):
+        elif self.modify_flow.is_active(session_id) and not self.booking_flow.is_active(session_id):
             mod_res = self.modify_flow.handle_turn(
                 session_id,
                 normalized_user_text,
@@ -1865,7 +1928,11 @@ class Agent:
                 ui_hint = mod_res.ui_hint
                 slot_picker = mod_res.slot_picker
                 turn_messages.append({"role": "assistant", "content": final_reply})
-        else:
+        elif self.booking_flow.is_active(session_id) or not any(
+            _CANCEL_OR_RESCHEDULE_RE.search(str(m.get("content", "")))
+            for m in session_history
+            if m.get("role") in ("user", "assistant")
+        ):
             flow_res = self.booking_flow.handle_turn(
                 session_id,
                 normalized_user_text,
