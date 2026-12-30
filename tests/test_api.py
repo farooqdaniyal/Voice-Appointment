@@ -1255,3 +1255,50 @@ def test_summary_rows_each_have_one_svg_icon_and_label():
         assert 'class="summary-row-icon"' in row_html
         assert lbl in row_html
         assert 'aria-hidden="true"' in row_html
+
+
+def test_slot_picker_reasons_past_booked_and_no_pii(test_setup, monkeypatch):
+    """slot_picker includes reason='past' for today's earlier slots, 'booked' for taken slots, None for free slots, no 'past' on future dates, and no PII."""
+    from app.tools import book_appointment
+
+    client, _, db_path = test_setup
+    fixed_now = datetime(2026, 12, 30, 14, 15, tzinfo=ZoneInfo("Asia/Karachi"))
+    monkeypatch.setattr("app.tools.get_now_pkt", lambda: fixed_now)
+
+    today_str = fixed_now.date().isoformat()
+    future_str = (fixed_now.date() + timedelta(days=3)).isoformat()
+
+    res_book = book_appointment(
+        customer_name="Secret Customer",
+        customer_phone="03000000000",
+        customer_email="secret@example.com",
+        service_type="RAG Systems",
+        date=today_str,
+        time_slot="16:00",
+        db_path=db_path,
+    )
+    assert res_book["success"] is True
+
+    r_today = client.get(f"/slots/{today_str}")
+    assert r_today.status_code == 200
+    slots_today = {s["start"]: s for s in r_today.json()["data"]["slot_picker"]["slots"]}
+
+    assert slots_today["11:00"]["available"] is False
+    assert slots_today["11:00"]["reason"] == "past"
+    assert slots_today["14:00"]["available"] is False
+    assert slots_today["14:00"]["reason"] == "past"
+    assert slots_today["16:00"]["available"] is False
+    assert slots_today["16:00"]["reason"] == "booked"
+    assert slots_today["17:00"]["available"] is True
+    assert slots_today["17:00"]["reason"] is None
+
+    raw_today = r_today.text
+    assert "Secret Customer" not in raw_today
+    assert "03000000000" not in raw_today
+    assert "secret@example.com" not in raw_today
+
+    r_future = client.get(f"/slots/{future_str}")
+    assert r_future.status_code == 200
+    reasons_future = [s["reason"] for s in r_future.json()["data"]["slot_picker"]["slots"]]
+    assert "past" not in reasons_future
+    assert all(r is None for r in reasons_future)

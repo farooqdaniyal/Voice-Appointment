@@ -40,10 +40,14 @@ from app.tools import (
 )
 from app.validation import normalize_phone as strict_normalize_phone
 
-_REF_CODE_RE = re.compile(r"\b(APT-[A-Z0-9]{4,})\b", re.IGNORECASE)
-_CANCEL_INTENT_RE = re.compile(r"\b(?:cancel|cancellation|mansookh)\b", re.IGNORECASE)
+_REF_CODE_RE = re.compile(r"\bAPT[\s\-]+([A-Z0-9]{4,})\b", re.IGNORECASE)
+_CANCEL_INTENT_RE = re.compile(r"\b(?:cancel|cancle|cancell|cancellation|mansookh)\b", re.IGNORECASE)
 _RESCHEDULE_INTENT_RE = re.compile(
-    r"\b(?:reschedul\w*|change\s+(?:my\s+)?(?:appointment|booking)|move\s+(?:my\s+)?(?:appointment|booking)|tabdeel\w*|badal\w*)\b",
+    r"\b(?:reschedul\w*|reshedule|reschedual|change\s+(?:my\s+)?(?:appointment|booking)|move\s+(?:my\s+)?(?:appointment|booking)|tabdeel\w*|badal\w*)\b",
+    re.IGNORECASE,
+)
+_CONFIRM_CANCEL_ABORT_RE = re.compile(
+    r"^\s*cancel(?:\s+(?:it|this|reschedule|cancellation))?[\s.!]*$",
     re.IGNORECASE,
 )
 _PHONE_SCAN_RE = re.compile(r"\+?\d[\d\s\-\(\)\.]{4,}\d")
@@ -56,8 +60,10 @@ _MISSING_AT_EMAIL_RE = re.compile(
 
 
 def _extract_ref_code(text: str) -> Optional[str]:
-    m = _REF_CODE_RE.search(text or "")
-    return m.group(1).strip().upper() if m else None
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    cleaned = cleaned.rstrip(".,!?;:")
+    m = _REF_CODE_RE.search(cleaned)
+    return f"APT-{m.group(1).upper()}" if m else None
 
 
 def _extract_contact_candidate(text: str) -> Tuple[Optional[str], str]:
@@ -529,7 +535,7 @@ class ModifyFlowManager:
                         )
                     return ModifyFlowResult(handled=True, reply=msg, pending_confirmation=False)
 
-                if _CONFIRM_NO_RE.match(clean_text):
+                if _CONFIRM_NO_RE.match(clean_text) or _CONFIRM_CANCEL_ABORT_RE.match(clean_text):
                     self.reset_state(session_id)
                     return ModifyFlowResult(
                         handled=True,

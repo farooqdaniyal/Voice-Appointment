@@ -327,11 +327,15 @@ def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None)
 
     # Filter out booked/overlapped slots, and past slots if booking for today
     available_slots: List[str] = []
+    slot_reasons: Dict[str, Optional[str]] = {}
     for slot in DAILY_SLOTS:
         if any(_slots_overlap(slot, existing) for existing in booked_slots):
+            slot_reasons[slot] = "booked"
             continue
         if is_today and slot <= current_time_str:
+            slot_reasons[slot] = "past"
             continue
+        slot_reasons[slot] = None
         available_slots.append(slot)
 
     weekday_name = date_val.strftime("%A")
@@ -346,6 +350,7 @@ def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None)
                 "start": s,
                 "display": format_slot_range(s),
                 "available": s in available_set,
+                "reason": slot_reasons.get(s),
             }
             for s in DAILY_SLOTS
         ],

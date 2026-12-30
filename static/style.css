@@ -918,6 +918,12 @@ button:focus-visible, input:focus-visible {
   filter: none;
 }
 
+.slot-chip.unavailable.past {
+  border: 1.5px solid #E2E8F0;
+  background: #F8FAFC;
+  color: #64748B;
+}
+
 .slot-chip.unavailable .slot-chip-start { text-decoration: line-through; }
 .slot-chip.unavailable .slot-chip-end   { color: #64748B; }
 
@@ -1160,6 +1166,12 @@ button:focus-visible, input:focus-visible {
   color: #475569;
   cursor: not-allowed;
   filter: none;
+}
+
+.inline-time-chip.unavailable.past {
+  border: 1.5px solid #E2E8F0;
+  background: #F8FAFC;
+  color: #64748B;
 }
 
 .inline-time-chip.unavailable .inline-time-start { text-decoration: line-through; }

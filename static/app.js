@@ -393,10 +393,32 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  let isSummaryReadyToConfirm = false;
+
   function setInputsLocked(locked) {
     if (messageInput) messageInput.disabled = locked;
     if (sendBtn) sendBtn.disabled = locked;
     if (voiceBtn) voiceBtn.disabled = locked;
+    if (servicePills) {
+      servicePills.querySelectorAll("button.service-pill").forEach((btn) => {
+        btn.disabled = locked;
+      });
+    }
+    if (summaryConfirmBtn) {
+      summaryConfirmBtn.disabled = locked || !isSummaryReadyToConfirm || isConfirmSubmitting;
+    }
+    if (chatMessages) {
+      chatMessages.querySelectorAll(".inline-service-card, .inline-time-card").forEach((card) => {
+        if (card.dataset.locked === "1") return;
+        card.querySelectorAll("button.inline-service-chip, button.inline-time-chip").forEach((btn) => {
+          if (btn.classList.contains("unavailable")) {
+            btn.disabled = true;
+          } else {
+            btn.disabled = locked;
+          }
+        });
+      });
+    }
   }
 
   function showTyping(show) {
@@ -589,6 +611,8 @@ document.addEventListener("DOMContentLoaded", () => {
       );
     }
 
+    isSummaryReadyToConfirm = Boolean(allReady);
+
     if (summaryConfirmBtn) {
       summaryConfirmBtn.textContent =
         mode === "reschedule"
@@ -596,19 +620,22 @@ document.addEventListener("DOMContentLoaded", () => {
           : mode === "cancel"
             ? "Confirm cancellation"
             : "Confirm Appointment";
-      summaryConfirmBtn.disabled = !allReady || isConfirmSubmitting;
+      summaryConfirmBtn.disabled = !allReady || isConfirmSubmitting || isSendingChat;
     }
   }
 
   if (summaryConfirmBtn) {
     summaryConfirmBtn.addEventListener("click", async () => {
-      if (summaryConfirmBtn.disabled || isConfirmSubmitting) return;
+      if (summaryConfirmBtn.disabled || isConfirmSubmitting || isSendingChat) return;
       isConfirmSubmitting = true;
       summaryConfirmBtn.disabled = true;
       try {
         await sendMessage("yes");
       } finally {
         isConfirmSubmitting = false;
+        if (summaryConfirmBtn) {
+          summaryConfirmBtn.disabled = !isSummaryReadyToConfirm || isSendingChat;
+        }
       }
     });
   }
@@ -616,8 +643,10 @@ document.addEventListener("DOMContentLoaded", () => {
   // =========================================================================
   // Message Rendering (XSS-safe textContent only)
   // =========================================================================
-  function appendMessage(sender, text) {
-    disableOlderChoiceCards();
+  function appendMessage(sender, text, opts) {
+    if (sender === "assistant" && !(opts && opts.isError)) {
+      disableOlderChoiceCards();
+    }
 
     const wrapper = document.createElement("div");
     wrapper.className = `message-wrapper ${sender}`;
@@ -698,13 +727,13 @@ document.addEventListener("DOMContentLoaded", () => {
       chip.setAttribute("aria-label", `Select ${String(serviceName)}`);
 
       chip.addEventListener("click", async () => {
-        if (chip.disabled || card.dataset.locked === "1") return;
-        card.dataset.locked = "1";
+        if (isSendingChat || chip.disabled || card.dataset.locked === "1") return;
         chip.classList.add("selected");
-        card.querySelectorAll("button.inline-service-chip").forEach((btn) => {
-          btn.disabled = true;
-        });
-        await sendMessage(String(serviceName));
+        const ok = await sendMessage(String(serviceName));
+        if (!ok) {
+          delete card.dataset.locked;
+          chip.classList.remove("selected");
+        }
       });
 
       chipsWrap.appendChild(chip);
@@ -719,6 +748,22 @@ document.addEventListener("DOMContentLoaded", () => {
 
     contentCol.appendChild(card);
     scrollToBottom();
+  }
+
+  function buildSlotHelperText(slots) {
+    const list = Array.isArray(slots) ? slots : [];
+    const hasPast = list.some((s) => !s.available && s.reason === "past");
+    const hasBooked = list.some((s) => !s.available && (s.reason === "booked" || !s.reason));
+    if (hasPast && hasBooked) {
+      return "Tap a slot, or type a time below. Greyed slots are unavailable (passed or already booked).";
+    }
+    if (hasPast) {
+      return "Tap a slot, or type a time below. Greyed slots have already passed.";
+    }
+    if (hasBooked) {
+      return "Tap a slot, or type a time below. Greyed slots are already booked.";
+    }
+    return "Tap a slot, or type a time below.";
   }
 
   function appendTimeChoiceCard(contentCol, slotPickerData) {
@@ -776,18 +821,23 @@ document.addEventListener("DOMContentLoaded", () => {
 
       if (!slot.available) {
         chip.disabled = true;
-        chip.classList.add("unavailable");
-        chip.setAttribute("aria-label", `${displayStr}, already booked`);
+        if (slot.reason === "past") {
+          chip.classList.add("unavailable", "past");
+          chip.setAttribute("aria-label", `${displayStr}, already passed`);
+        } else {
+          chip.classList.add("unavailable", "booked");
+          chip.setAttribute("aria-label", `${displayStr}, already booked`);
+        }
       } else {
         chip.setAttribute("aria-label", `Select ${displayStr}`);
         chip.addEventListener("click", async () => {
-          if (chip.disabled || card.dataset.locked === "1") return;
-          card.dataset.locked = "1";
+          if (isSendingChat || chip.disabled || card.dataset.locked === "1") return;
           chip.classList.add("selected");
-          card.querySelectorAll("button.inline-time-chip").forEach((btn) => {
-            btn.disabled = true;
-          });
-          await sendMessage(String(slot.start || ""), displayStr);
+          const ok = await sendMessage(String(slot.start || ""), displayStr);
+          if (!ok) {
+            delete card.dataset.locked;
+            chip.classList.remove("selected");
+          }
         });
       }
 
@@ -798,7 +848,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const helperEl = document.createElement("div");
     helperEl.className = "inline-time-helper";
-    helperEl.textContent = "Tap a slot, or type a time below. Greyed slots are already booked.";
+    helperEl.textContent = buildSlotHelperText(slotPickerData.slots);
     card.appendChild(helperEl);
 
     contentCol.appendChild(card);
@@ -876,7 +926,7 @@ document.addEventListener("DOMContentLoaded", () => {
   // Send a text message through /chat
   // =========================================================================
   async function sendMessage(text, displayText, extraPayload) {
-    if (!text || isSendingChat) return;
+    if (!text || isSendingChat) return false;
     isSendingChat = true;
     const reqId = ++latestChatReqId;
 
@@ -897,15 +947,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
       showTyping(false);
 
-      if (reqId !== latestChatReqId) return;
+      if (reqId !== latestChatReqId) return false;
 
       if (!response.ok) {
-        appendMessage("assistant", handleErrorStatus(response.status, response.headers));
-        return;
+        appendMessage("assistant", handleErrorStatus(response.status, response.headers), { isError: true });
+        return false;
       }
 
       const data = await response.json();
-      if (reqId !== latestChatReqId) return;
+      if (reqId !== latestChatReqId) return false;
 
       if (data.session_id) {
         sessionId = data.session_id;
@@ -921,10 +971,12 @@ document.addEventListener("DOMContentLoaded", () => {
       if (data.booking) appendBookingCard(data.booking);
       if (data.booking_state) updateBookingSummaryPanel(data.booking_state);
       escalationBanner.style.display = data.escalated ? "flex" : "none";
+      return true;
 
     } catch (_) {
       showTyping(false);
-      appendMessage("assistant", "Network connection lost. Please check your connection and try again.");
+      appendMessage("assistant", "Network connection lost. Please check your connection and try again.", { isError: true });
+      return false;
     } finally {
       isSendingChat = false;
       setInputsLocked(false);
@@ -1318,10 +1370,15 @@ document.addEventListener("DOMContentLoaded", () => {
             if (slotBookBtn) slotBookBtn.disabled = false;
           });
         } else {
-          chip.className = "slot-chip unavailable";
           chip.disabled = true;
           chip.setAttribute("aria-disabled", "true");
-          chip.setAttribute("aria-label", `${displayStr}, already booked`);
+          if (slot.reason === "past") {
+            chip.className = "slot-chip unavailable past";
+            chip.setAttribute("aria-label", `${displayStr}, already passed`);
+          } else {
+            chip.className = "slot-chip unavailable booked";
+            chip.setAttribute("aria-label", `${displayStr}, already booked`);
+          }
         }
 
         slotChips.appendChild(chip);

@@ -34,6 +34,7 @@ from app.booking_flow import (
     _ESCAPE_RE as _BOOKING_ESCAPE_RE,
     BookingFlowManager,
     detect_top_level_intent,
+    extract_date,
     prompt_for_field,
 )
 from app.database import create_call_log
@@ -319,6 +320,14 @@ _PREMATURE_CONFIRM_RE = re.compile(
 )
 
 _AMBIGUOUS_CLARIFY_REPLY = "Could you tell me exactly what you would like to do: book, reschedule or cancel?"
+_NO_FLOW_CLARIFY_REPLY = (
+    "Would you like to Book an appointment (and if so, which service?), "
+    "Check Slots, Reschedule, or Cancel?"
+)
+_AMBIGUOUS_FOLLOWUP_RE = re.compile(
+    r"^(?:which(?:\s+one)?|what|huh|pardon|sorry|meaning|elaborate)\s*\??$",
+    re.IGNORECASE,
+)
 _BARE_AFFIRMATIVE_RE = re.compile(
     r"^(?:yes|yeah|yep|yup|haan|han|ji|ok|okay|sure|theek\s+hai|thik\s+hai|bilkul|fine|alright)[\s.!]*$",
     re.IGNORECASE,
@@ -392,6 +401,36 @@ _GRATITUDE_RE = re.compile(
     r"^(?:thanks?(?:\s+you)?|thank\s+u|thx|ty|shukriya|jazakallah|appreciate\s+it|great[,\s]+thanks?)[\s.!]*$",
     re.IGNORECASE,
 )
+
+_CLOSING_NO_THANKS_RE = re.compile(
+    r"^(?:no[,\s]+thanks?(?:\s+you)?|no[,\s]+thank(?:\s+you)?|bye(?:\s+bye)?|goodbye|see\s+you|allah\s+hafiz|khuda\s+hafiz)[\s.!]*$",
+    re.IGNORECASE,
+)
+
+_NO_FLOW_SHORT_INPUT_RE = re.compile(
+    r"^(?:"
+    r"[\W_]+|"
+    r"[a-zA-Z0-9][\s.!?]*|"
+    r"(?:no|nope|nah|nahi|hmm+|hm+|uh+|um+|er+|ah+|oh+|acha|accha|idk|maybe|kk)"
+    r"[\s.!?]*"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_no_flow_short_or_filler(text: str) -> bool:
+    """Return True for short/filler inputs when no flow and no pending question are active."""
+    clean = (text or "").strip()
+    if not clean:
+        return True
+    if _GRATITUDE_RE.match(clean) or _CLOSING_NO_THANKS_RE.match(clean):
+        return False
+    return bool(
+        _NO_FLOW_SHORT_INPUT_RE.match(clean)
+        or _BARE_AFFIRMATIVE_RE.match(clean)
+        or _is_filler_only(clean)
+        or _AMBIGUOUS_FOLLOWUP_RE.match(clean)
+    )
 
 
 def _user_explicitly_requested_human(text: str) -> bool:
@@ -528,7 +567,7 @@ def _contextual_clarify_reply(session_history: List[Dict[str, Any]]) -> str:
         return "Which service would you like?"
     if _PREMATURE_CONFIRM_RE.search(last_assistant):
         return _AMBIGUOUS_CLARIFY_REPLY
-    return "Could you please share the specific detail so we can proceed?"
+    return _NO_FLOW_CLARIFY_REPLY
 
 _USER_PHONE_RE = re.compile(r"\+?\d[\d\s\-\(\)\.]{5,}\d")
 _USER_EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
@@ -1812,12 +1851,15 @@ class Agent:
         ui_options: Optional[List[str]] = None
         slot_picker: Optional[Dict[str, Any]] = None
 
-        top_intent = detect_top_level_intent(raw_user_text or "")
+        allow_intent_typos = not (
+            self.booking_flow.is_active(session_id) or self.modify_flow.is_active(session_id)
+        )
+        top_intent = detect_top_level_intent(raw_user_text or "", allow_typos=allow_intent_typos)
         is_escape_phrase = bool(_BOOKING_ESCAPE_RE.search(raw_user_text or ""))
         was_booking_active = self.booking_flow.is_active(session_id)
         was_modify_active = self.modify_flow.is_active(session_id)
         in_cancel_or_reschedule = bool(
-            (self.modify_flow.is_active(session_id) and top_intent != "book")
+            (self.modify_flow.is_active(session_id) and top_intent not in ("book", "check_slots", "menu"))
             or (top_intent in ("reschedule", "cancel", "modify", "ref_code") and not is_escape_phrase)
         )
 
@@ -1836,6 +1878,30 @@ class Agent:
             ui_options = flow_res.options
             slot_picker = flow_res.slot_picker
             turn_messages.append({"role": "assistant", "content": final_reply})
+        elif top_intent == "menu":
+            self.booking_flow.reset_state(session_id)
+            self.modify_flow.reset_state(session_id)
+            self._set_session_meta(session_id, None, False)
+            routed_handler = "deterministic"
+            handled_by_booking_flow = True
+            if was_booking_active:
+                final_reply = (
+                    "Booking canceled. How else can I help you today? "
+                    "Would you like to book, reschedule, or cancel an appointment?"
+                )
+            else:
+                final_reply = f"Started over — {_NO_FLOW_CLARIFY_REPLY}"
+            turn_messages.append({"role": "assistant", "content": final_reply})
+        elif top_intent == "check_slots":
+            self.booking_flow.reset_state(session_id)
+            self.modify_flow.reset_state(session_id)
+            self._set_session_meta(session_id, None, False)
+            chk_date, chk_date_err, _ = extract_date(normalized_user_text)
+            if not chk_date and not chk_date_err:
+                routed_handler = "deterministic"
+                handled_by_booking_flow = True
+                final_reply = "Which date would you like to check available slots for?"
+                turn_messages.append({"role": "assistant", "content": final_reply})
         elif top_intent == "book" and not self.booking_flow.is_active(session_id):
             # Explicit switch to booking from modify_flow or idle: clear modify state (never lockout), start fresh
             self.modify_flow.reset_state(session_id)
@@ -1930,10 +1996,13 @@ class Agent:
                 ui_hint = mod_res.ui_hint
                 slot_picker = mod_res.slot_picker
                 turn_messages.append({"role": "assistant", "content": final_reply})
-        elif self.booking_flow.is_active(session_id) or not any(
-            _CANCEL_OR_RESCHEDULE_RE.search(str(m.get("content", "")))
-            for m in session_history
-            if m.get("role") in ("user", "assistant")
+        elif top_intent != "check_slots" and (
+            self.booking_flow.is_active(session_id)
+            or not any(
+                _CANCEL_OR_RESCHEDULE_RE.search(str(m.get("content", "")))
+                for m in session_history
+                if m.get("role") in ("user", "assistant")
+            )
         ):
             flow_res = self.booking_flow.handle_turn(
                 session_id,
@@ -1966,7 +2035,16 @@ class Agent:
             final_reply = "Please answer yes to confirm or no to cancel."
             keep_pending_confirmation = True
             turn_messages.append({"role": "assistant", "content": final_reply})
-        elif not final_reply and (_BARE_AFFIRMATIVE_RE.match((raw_user_text or "").strip()) or _is_filler_only(raw_user_text)):
+        elif not final_reply and (
+            _BARE_AFFIRMATIVE_RE.match((raw_user_text or "").strip())
+            or _is_filler_only(raw_user_text)
+            or (
+                not self.booking_flow.is_active(session_id)
+                and not self.modify_flow.is_active(session_id)
+                and not pending_confirmation
+                and _is_no_flow_short_or_filler(raw_user_text)
+            )
+        ):
             routed_handler = "deterministic"
             if pending_choice is not None:
                 opt_x, opt_y = pending_choice
@@ -1974,10 +2052,20 @@ class Agent:
                 keep_pending_choice = True
                 turn_messages.append({"role": "assistant", "content": final_reply})
             elif not pending_confirmation:
-                if _is_filler_only(raw_user_text) and not any(
-                    m.get("role") == "assistant" for m in session_history
+                raw_clean = (raw_user_text or "").strip().lower()
+                if (
+                    _is_filler_only(raw_user_text)
+                    and raw_clean not in ("ok", "okay", "sure")
+                    and not any(m.get("role") == "assistant" for m in session_history)
                 ):
                     final_reply = "Sure. Would you like to book, reschedule or cancel an appointment?"
+                elif _AMBIGUOUS_FOLLOWUP_RE.match((raw_user_text or "").strip()) or (
+                    not self.booking_flow.is_active(session_id)
+                    and not self.modify_flow.is_active(session_id)
+                    and _is_no_flow_short_or_filler(raw_user_text)
+                    and _contextual_clarify_reply(session_history) in (_AMBIGUOUS_CLARIFY_REPLY, _NO_FLOW_CLARIFY_REPLY)
+                ):
+                    final_reply = _NO_FLOW_CLARIFY_REPLY
                 else:
                     final_reply = _contextual_clarify_reply(session_history)
                 turn_messages.append({"role": "assistant", "content": final_reply})

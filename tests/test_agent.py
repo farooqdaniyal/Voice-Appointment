@@ -1868,7 +1868,10 @@ def test_bare_yes_with_nothing_pending_returns_clarifying_question_without_llm(t
     assert res["escalated"] is False
     assert res["tool_calls"] == []
     assert len(client.recorded_calls) == 0
-    assert res["reply"] == "Could you tell me exactly what you would like to do: book, reschedule or cancel?"
+    assert res["reply"] == (
+        "Would you like to Book an appointment (and if so, which service?), "
+        "Check Slots, Reschedule, or Cancel?"
+    )
 
 
 def test_genuine_outage_across_all_tiers_before_tool_still_escalates(temp_db, monkeypatch):
@@ -3797,3 +3800,239 @@ def test_booking_flow_stt_sentence_time_and_reschedule_bare_hour(temp_db):
 
     r_yes = agent.handle_message(sid_r, "yes")
     assert "rescheduled" in r_yes["reply"].lower() or "4:00 pm – 5:00 pm pkt" in r_yes["reply"].lower()
+
+
+def test_ambiguous_followup_hey_yes_which_does_not_show_slots_or_ask_name(temp_db):
+    """'hey' -> 'yes' -> 'which' with no flow/service selected asks what the user wants to do, without showing slots or asking for a name."""
+    client = FakeGroqClient([
+        FakeCompletionResponse(content="Hello! How can I help you with your appointment today?"),
+    ])
+    agent = Agent(client=client)
+    sid = "sess-hey-yes-which"
+
+    r1 = agent.handle_message(sid, "hey")
+    assert "how can i help" in r1["reply"].lower()
+    assert len(client.recorded_calls) == 1
+
+    r2 = agent.handle_message(sid, "yes")
+    assert r2["escalated"] is False
+    assert r2["tool_calls"] == []
+    assert len(client.recorded_calls) == 1
+    assert "book" in r2["reply"].lower()
+    assert "check slots" in r2["reply"].lower()
+    assert "reschedule" in r2["reply"].lower()
+    assert "cancel" in r2["reply"].lower()
+    assert "service" in r2["reply"].lower()
+    assert "name" not in r2["reply"].lower()
+
+    r3 = agent.handle_message(sid, "which")
+    assert r3["escalated"] is False
+    assert r3["tool_calls"] == []
+    assert len(client.recorded_calls) == 1
+    assert r3.get("slot_picker") is None
+    assert "book" in r3["reply"].lower()
+    assert "check slots" in r3["reply"].lower()
+    assert "reschedule" in r3["reply"].lower()
+    assert "cancel" in r3["reply"].lower()
+    assert "service" in r3["reply"].lower()
+    assert "name" not in r3["reply"].lower()
+    assert "11:00" not in r3["reply"]
+
+
+def test_no_flow_short_and_filler_inputs_return_clarify_and_preserve_closings(temp_db):
+    """Short/filler inputs with no active flow return _NO_FLOW_CLARIFY_REPLY; thanks/no thank keep current behavior."""
+    from app.agent import _NO_FLOW_CLARIFY_REPLY
+
+    client = FakeGroqClient([
+        FakeCompletionResponse(content="You're welcome! Let me know if you need anything else."),
+        FakeCompletionResponse(content="No problem, goodbye!"),
+    ])
+    agent = Agent(client=client)
+
+    for idx, text in enumerate(("ok", "no", "hmm", "acha", "haan", "yes", "k", "x", "??")):
+        res = agent.handle_message(f"sess-noflow-{idx}", text)
+        assert res["reply"] == _NO_FLOW_CLARIFY_REPLY
+        assert res["tool_calls"] == []
+        assert res["escalated"] is False
+        assert "name" not in res["reply"].lower()
+        assert "11:00" not in res["reply"]
+    assert len(client.recorded_calls) == 0
+
+    r_thanks = agent.handle_message("sess-thanks", "thanks")
+    assert "welcome" in r_thanks["reply"].lower()
+    assert len(client.recorded_calls) == 0
+
+    r_no_thank = agent.handle_message("sess-no-thank", "no thank")
+    assert r_no_thank["reply"] != _NO_FLOW_CLARIFY_REPLY
+    assert len(client.recorded_calls) == 1
+
+
+def test_mid_flow_interruptions_cancel_disambiguation_and_lockout_persistence(temp_db):
+    """Mid-booking switches clear old state; plain 'cancel' abandons booking; confirm 'cancel' aborts; lockout persists."""
+    from app.database import get_appointment_by_ref
+    from app.security import verification_lockout
+    from app.tools import book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    d2 = (get_now_pkt() + timedelta(days=5)).strftime("%Y-%m-%d")
+    client = FakeGroqClient([])
+    agent = Agent(client=client)
+
+    # 1) Mid-booking switch to Reschedule, Check Slots, menu, start over
+    for switch_msg, expected_sub in (
+        ("Reschedule", "reference"),
+        ("Check Slots", "date"),
+        ("menu", "book"),
+        ("start over", "canceled"),
+    ):
+        sid = f"sess-switch-{switch_msg}"
+        agent.handle_message(sid, "Book Appointment")
+        agent.handle_message(sid, "Test User")
+        agent.handle_message(sid, "RAG Systems")
+        r_sw = agent.handle_message(sid, switch_msg)
+        assert expected_sub in r_sw["reply"].lower()
+        bs = r_sw["booking_state"]
+        assert bs.get("name") is None
+        assert bs.get("service") is None
+
+    # 2) Mid-booking plain "cancel" abandons booking without asking for reference code
+    sid_cb = "sess-cancel-booking"
+    agent.handle_message(sid_cb, "Book Appointment")
+    agent.handle_message(sid_cb, "Test User")
+    r_cb = agent.handle_message(sid_cb, "cancel")
+    assert r_cb["reply"] == "Okay, I've stopped this booking. Anything else?"
+    assert "reference" not in r_cb["reply"].lower()
+    assert r_cb["booking_state"]["step"] == "idle"
+    assert agent.booking_flow.is_active(sid_cb) is False
+    assert agent.modify_flow.is_active(sid_cb) is False
+
+    # 3) At reschedule confirmation, "cancel" aborts and DB row is unchanged; switching drops verified & keeps lockout
+    b = book_appointment("Test User", "03000000000", "test@example.com", "RAG Systems", d1, "14:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+    sid_mod = "sess-mod-cancel-confirm"
+    agent.handle_message(sid_mod, f"Reschedule {ref}")
+    agent.handle_message(sid_mod, "wrong@example.com")
+    assert len(verification_lockout.session_failures.get(sid_mod, [])) == 1
+    agent.handle_message(sid_mod, "test@example.com")
+    assert agent.modify_flow.get_modify_state_dict(sid_mod)["step"] == "new_datetime"
+    r_sum = agent.handle_message(sid_mod, f"{d2} 4:00 PM")
+    assert "reply yes to confirm" in r_sum["reply"].lower()
+
+    r_abort = agent.handle_message(sid_mod, "cancel")
+    assert "unchanged" in r_abort["reply"].lower()
+    row = get_appointment_by_ref(ref, db_path=temp_db)
+    assert row["date"] == d1
+    assert row["time_slot"] == "14:00"
+    assert row["status"] == "booked"
+
+    # Switching from verified modify_flow to book drops verified flag
+    agent.handle_message(sid_mod, f"Reschedule {ref}")
+    agent.handle_message(sid_mod, "test@example.com")
+    assert agent.modify_flow.get_modify_state_dict(sid_mod)["step"] == "new_datetime"
+    agent.handle_message(sid_mod, "Book Appointment")
+    assert agent.modify_flow.is_active(sid_mod) is False
+    assert agent.modify_flow._sessions[sid_mod][1].verified is False
+
+    # Switching mid-verification preserves lockout failure counter
+    sid_lock = "sess-mod-switch-lockout"
+    agent.handle_message(sid_lock, f"Reschedule {ref}")
+    agent.handle_message(sid_lock, "wrong1@example.com")
+    agent.handle_message(sid_lock, "wrong2@example.com")
+    assert len(verification_lockout.session_failures.get(sid_lock, [])) == 2
+    agent.handle_message(sid_lock, "Book Appointment")
+    assert agent.modify_flow.is_active(sid_lock) is False
+    assert len(verification_lockout.session_failures.get(sid_lock, [])) == 2
+
+
+def test_ref_normalization_and_intent_typos(temp_db):
+    """Normalized lowercase/spaced/punctuated ref codes work; one-char-off does NOT; intent typos work; 'candle' does not."""
+    from app.tools import book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    b = book_appointment("Test User", "03000000000", "test@example.com", "RAG Systems", d1, "14:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+    spaced_lower_ref = "  " + ref.replace("-", "   ").lower() + "!!  "
+    one_off_ref = ref[:-1] + ("0" if ref[-1] != "0" else "1")
+
+    client = FakeGroqClient([FakeCompletionResponse(content="How can I help you?")])
+    agent = Agent(client=client)
+
+    # Spaced/lowercase/punctuated ref code works
+    sid_ok = "sess-ref-norm"
+    agent.handle_message(sid_ok, "I want to cancel my appointment")
+    agent.handle_message(sid_ok, spaced_lower_ref)
+    r_ver = agent.handle_message(sid_ok, "test@example.com")
+    assert "reply yes to confirm" in r_ver["reply"].lower()
+
+    # One-character-off ref code does NOT match
+    sid_bad = "sess-ref-oneoff"
+    agent.handle_message(sid_bad, "I want to cancel my appointment")
+    agent.handle_message(sid_bad, one_off_ref)
+    r_bad = agent.handle_message(sid_bad, "test@example.com")
+    assert "couldn't verify" in r_bad["reply"].lower() or "match" in r_bad["reply"].lower()
+
+    # Intent typos start the right flow; "candle" does not
+    assert "reference" in agent.handle_message("sess-typo-1", "reshedule")["reply"].lower()
+    assert "reference" in agent.handle_message("sess-typo-2", "cancle")["reply"].lower()
+    r_book_typo = agent.handle_message("sess-typo-3", "appoinment")
+    assert agent.booking_flow.is_active("sess-typo-3") is True
+    assert "service" in r_book_typo["reply"].lower()
+    r_candle = agent.handle_message("sess-typo-neg", "candle")
+    assert len(client.recorded_calls) == 1
+    assert r_candle["reply"] == "How can I help you?"
+
+
+def test_invalid_phone_and_email_5_attempt_cap_preserves_fields(temp_db):
+    """5 consecutive invalid phones or emails stay on the same step, keep collected fields, and offer restart/human."""
+    from app.tools import get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    agent = Agent(client=FakeGroqClient([]))
+
+    # Phone 5-attempt cap
+    sid_p = "sess-cap-phone"
+    agent.handle_message(sid_p, "Book Appointment")
+    agent.handle_message(sid_p, "Test User")
+    agent.handle_message(sid_p, "RAG Systems")
+    agent.handle_message(sid_p, d1)
+    agent.handle_message(sid_p, "4:00 PM")
+
+    for i in range(4):
+        r = agent.handle_message(sid_p, f"1234{i}")
+        assert agent.booking_flow.get_state_snapshot(sid_p).expected_field == "phone"
+        assert "start over" not in r["reply"].lower()
+
+    r5_p = agent.handle_message(sid_p, "99999")
+    snap_p = agent.booking_flow.get_state_snapshot(sid_p)
+    assert snap_p.expected_field == "phone"
+    assert snap_p.name == "Test User"
+    assert snap_p.service == "RAG Systems"
+    assert snap_p.date == d1
+    assert snap_p.time == "16:00"
+    assert "start over" in r5_p["reply"].lower()
+    assert "human" in r5_p["reply"].lower()
+
+    # Email 5-attempt cap
+    sid_e = "sess-cap-email"
+    agent.handle_message(sid_e, "Book Appointment")
+    agent.handle_message(sid_e, "Test User")
+    agent.handle_message(sid_e, "RAG Systems")
+    agent.handle_message(sid_e, d1)
+    agent.handle_message(sid_e, "4:00 PM")
+    agent.handle_message(sid_e, "03000000000")
+
+    for i in range(4):
+        r = agent.handle_message(sid_e, f"notanemail{i}")
+        assert agent.booking_flow.get_state_snapshot(sid_e).expected_field == "email"
+        assert "start over" not in r["reply"].lower()
+
+    r5_e = agent.handle_message(sid_e, "stillbad")
+    snap_e = agent.booking_flow.get_state_snapshot(sid_e)
+    assert snap_e.expected_field == "email"
+    assert snap_e.name == "Test User"
+    assert snap_e.service == "RAG Systems"
+    assert snap_e.date == d1
+    assert snap_e.time == "16:00"
+    assert snap_e.phone == "+923000000000"
+    assert "start over" in r5_e["reply"].lower()
+    assert "human" in r5_e["reply"].lower()

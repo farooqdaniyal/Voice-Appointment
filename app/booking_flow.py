@@ -119,7 +119,12 @@ _ESCAPE_RE = re.compile(
 )
 
 _RESCHEDULE_OR_CANCEL_RE = re.compile(
-    r"\b(?:reschedul\w*|cancel\s+(?:my\s+)?(?:existing\s+)?(?:appointment|booking)|APT-[A-Z0-9]{4,}|mansookh|tabdeel\w*|badal\w*)\b",
+    r"\b(?:reschedul\w*|cancel\s+(?:my\s+)?(?:existing\s+)?appointment|APT[\s\-]+[A-Z0-9]{4,}|mansookh|tabdeel\w*|badal\w*)\b",
+    re.IGNORECASE,
+)
+
+_CANCEL_BOOKING_ABANDON_RE = re.compile(
+    r"^\s*(?:cancel|cancel\s+(?:this\s+)?booking)\s*[.!?]*\s*$",
     re.IGNORECASE,
 )
 
@@ -164,17 +169,97 @@ _EXPLICIT_CANCEL_MESSAGES = frozenset({
     "cancel appointment",
     "i want to cancel my appointment",
 })
+_EXPLICIT_CHECK_SLOTS_MESSAGES = frozenset({
+    "check slots",
+    "check available slots",
+    "check slot",
+    "available slots",
+    "show slots",
+})
+_EXPLICIT_MENU_MESSAGES = frozenset({
+    "menu",
+    "start over",
+    "main menu",
+})
+
+_INTENT_TYPO_KEYWORDS: Tuple[Tuple[str, str], ...] = (
+    ("reschedule", "reschedule"),
+    ("rescheduling", "reschedule"),
+    ("cancel", "cancel"),
+    ("cancellation", "cancel"),
+    ("appointment", "book"),
+    ("booking", "book"),
+    ("book", "book"),
+)
+_INTENT_TYPO_NEGATIVES = frozenset({"candle", "candles", "schedule", "scheduled", "schedules"})
 
 
-def detect_top_level_intent(text: str) -> Optional[str]:
+def _damerau_levenshtein(a: str, b: str) -> int:
+    """Compute Damerau-Levenshtein distance (adjacent transpositions count as 1)."""
+    la, lb = len(a), len(b)
+    if a == b:
+        return 0
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            d[i][j] = min(
+                d[i - 1][j] + 1,
+                d[i][j - 1] + 1,
+                d[i - 1][j - 1] + cost,
+            )
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[la][lb]
+
+
+def _match_intent_with_typos(clean: str) -> Optional[str]:
     """
-    Detect an explicit top-level flow intent ('book' | 'reschedule' | 'cancel' | 'modify' | 'ref_code').
+    Match allow-listed intent keywords with edit distance 1 (2 for words >= 8 chars).
+    Returns 'reschedule', 'cancel', or 'book', or None.
+    """
+    tokens = re.findall(r"[a-zA-Z]{4,}", (clean or "").lower())
+    if not tokens:
+        return None
+    for tok in tokens:
+        if tok in _INTENT_TYPO_NEGATIVES:
+            continue
+        for keyword, intent in _INTENT_TYPO_KEYWORDS:
+            if tok == keyword:
+                continue
+            max_dist = 2 if len(keyword) >= 8 else 1
+            if abs(len(tok) - len(keyword)) > max_dist:
+                continue
+            if _damerau_levenshtein(tok, keyword) <= max_dist:
+                return intent
+    return None
+
+
+def detect_top_level_intent(text: str, allow_typos: bool = True) -> Optional[str]:
+    """
+    Detect an explicit top-level flow intent
+    ('book' | 'reschedule' | 'cancel' | 'modify' | 'ref_code' | 'check_slots' | 'menu').
     Returns None for normal field answers (names, emails, yes/no, times, etc.).
     """
     clean = _strip_fillers(text or "")
     if not clean:
         return None
     low = clean.lower().rstrip(".!? ")
+    if low in _EXPLICIT_MENU_MESSAGES:
+        return "menu"
+    if low in _EXPLICIT_CHECK_SLOTS_MESSAGES or re.match(
+        r"^(?:check\s+(?:available\s+)?slots?|available\s+slots?)(?:\s+(?:for|on|today|tomorrow)\b.*)$",
+        low,
+    ):
+        return "check_slots"
     if low in _EXPLICIT_BOOK_MESSAGES:
         return "book"
     if low in _EXPLICIT_RESCHEDULE_MESSAGES:
@@ -182,13 +267,17 @@ def detect_top_level_intent(text: str) -> Optional[str]:
     if low in _EXPLICIT_CANCEL_MESSAGES:
         return "cancel"
     if _RESCHEDULE_OR_CANCEL_RE.search(clean) and not _ESCAPE_RE.search(clean):
-        if re.search(r"\bAPT-[A-Z0-9]{4,}\b", clean, re.IGNORECASE) and not re.search(
+        if re.search(r"\bAPT[\s\-]+[A-Z0-9]{4,}\b", clean, re.IGNORECASE) and not re.search(
             r"\b(?:reschedul\w*|cancel|mansookh|tabdeel\w*|badal\w*)\b", clean, re.IGNORECASE
         ):
             return "ref_code"
         return "modify"
     if _BOOKING_INTENT_RE.search(clean) and not _RESCHEDULE_OR_CANCEL_RE.search(clean):
         return "book"
+    if allow_typos and not _ESCAPE_RE.search(clean):
+        typo_intent = _match_intent_with_typos(clean)
+        if typo_intent is not None:
+            return typo_intent
     return None
 
 
@@ -286,6 +375,7 @@ class BookingState:
     awaiting_edit_field_choice: bool = False
     pushback_fields: Set[str] = field(default_factory=set)
     invalid_phone_attempts: int = 0
+    invalid_email_attempts: int = 0
     pending_email_typed: Optional[str] = None
     pending_email_suggested: Optional[str] = None
     last_active: float = field(default_factory=_time.time)
@@ -673,6 +763,7 @@ class BookingFlowManager:
         state.awaiting_edit_field_choice = False
         state.pushback_fields.clear()
         state.invalid_phone_attempts = 0
+        state.invalid_email_attempts = 0
         state.pending_email_typed = None
         state.pending_email_suggested = None
 
@@ -698,7 +789,7 @@ class BookingFlowManager:
         # Do not hijack single-turn confirmation utterances like "Yes, book it." or "Confirm..." when no flow is active
         if re.match(r"^(?:yes|yeah|yep|yup|haan|han|ji|confirm)\b", clean, re.IGNORECASE):
             return False
-        if _BOOKING_INTENT_RE.search(clean):
+        if _BOOKING_INTENT_RE.search(clean) or detect_top_level_intent(clean, allow_typos=True) == "book":
             return True
         if extract_service(clean) is not None and "?" not in clean:
             return True
@@ -812,6 +903,12 @@ class BookingFlowManager:
         email_val, email_err, _ = extract_email(text, allow_spoken=(state.expected_field == "email"))
         if email_err:
             state.expected_field = "email"
+            state.invalid_email_attempts += 1
+            if state.invalid_email_attempts >= 5:
+                return (
+                    "You've entered an invalid email address several times. "
+                    "You can say 'start over' to restart or ask to talk to a human."
+                ), info, remainder
             return email_err, info, remainder
         if email_val is not None:
             info["extracted_any"] = True
@@ -827,6 +924,7 @@ class BookingFlowManager:
                         remainder,
                     )
                 state.email = email_val
+                state.invalid_email_attempts = 0
             remainder = _EMAIL_RE.sub(" ", remainder)
 
         # Only scan for phone if not strictly answering date unless phone-like digits exist
@@ -845,6 +943,11 @@ class BookingFlowManager:
                     "Booking flow phone validation failed attempts=%d",
                     state.invalid_phone_attempts,
                 )
+                if state.invalid_phone_attempts >= 5:
+                    return (
+                        "You've entered an invalid phone number several times. "
+                        "You can say 'start over' to restart or ask to talk to a human."
+                    ), info, remainder
                 if state.invalid_phone_attempts >= 3:
                     return (
                         f"{phone_err}\n"
@@ -1185,7 +1288,15 @@ class BookingFlowManager:
                         state.name = name_val
                 return self.next_step(state, time_added=(state.time is not None))
 
-            # 2. Active flow: handle escape words and reschedule/cancel switch
+            # 2. Active flow: handle plain cancel booking, escape words, and reschedule/cancel switch
+            if _CANCEL_BOOKING_ABANDON_RE.match(clean_text):
+                self.reset_state(session_id)
+                return BookingFlowResult(
+                    handled=True,
+                    reply="Okay, I've stopped this booking. Anything else?",
+                    pending_confirmation=False,
+                )
+
             if _ESCAPE_RE.search(clean_text):
                 self.reset_state(session_id)
                 return BookingFlowResult(
@@ -1467,12 +1578,18 @@ class BookingFlowManager:
                         "Booking flow phone validation failed attempts=%d",
                         state.invalid_phone_attempts,
                     )
-                    msg = INVALID_PHONE_MSG
-                    if state.invalid_phone_attempts >= 3:
+                    if state.invalid_phone_attempts >= 5:
                         msg = (
-                            f"{msg}\n"
-                            "If you are having trouble, you can ask me to connect you with a person."
+                            "You've entered an invalid phone number several times. "
+                            "You can say 'start over' to restart or ask to talk to a human."
                         )
+                    else:
+                        msg = INVALID_PHONE_MSG
+                        if state.invalid_phone_attempts >= 3:
+                            msg = (
+                                f"{msg}\n"
+                                "If you are having trouble, you can ask me to connect you with a person."
+                            )
                     return BookingFlowResult(
                         handled=True,
                         reply=msg,
@@ -1482,9 +1599,17 @@ class BookingFlowManager:
 
             if expected == "email":
                 if state.email is None:
+                    state.invalid_email_attempts += 1
+                    if state.invalid_email_attempts >= 5:
+                        email_msg = (
+                            "You've entered an invalid email address several times. "
+                            "You can say 'start over' to restart or ask to talk to a human."
+                        )
+                    else:
+                        email_msg = "Invalid email address. Please provide a valid email address (for example, name@example.com)."
                     return BookingFlowResult(
                         handled=True,
-                        reply="Invalid email address. Please provide a valid email address (for example, name@example.com).",
+                        reply=email_msg,
                         pending_confirmation=False,
                     )
                 return self.next_step(state, prefix=service_ack)
