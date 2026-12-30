@@ -1018,7 +1018,7 @@ button:focus-visible, input:focus-visible {
 }
 
 .message-wrapper.user .message-bubble {
-  background: linear-gradient(135deg, #F97316 0%, #EA580C 100%);
+  background: var(--brand-gradient);
   color: #FFFFFF;
   border-bottom-right-radius: 5px;
   display: flex;
