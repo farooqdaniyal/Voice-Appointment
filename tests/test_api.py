@@ -1215,3 +1215,27 @@ def test_frontend_modify_summary_contract():
     assert "Confirm cancellation" in app_js
     assert "state.phone_masked || state.phone" in app_js
     assert "state.email_masked || state.email" in app_js
+
+
+def test_responsive_topbar_single_breakpoint_contract():
+    """Verify static/index.html, style.css, and app.js enforce the 1200px breakpoint for hamburger vs Appointment Workspace banner."""
+    root = Path(__file__).resolve().parent.parent
+    index_html = (root / "static" / "index.html").read_text(encoding="utf-8")
+    style_css = (root / "static" / "style.css").read_text(encoding="utf-8")
+    app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="openLeftDrawer"' in index_html
+    assert 'aria-label="Open menu"' in index_html
+    assert 'aria-controls="leftSidebar"' in index_html
+    assert 'id="workspaceBanner"' in index_html
+    assert "Appointment Workspace" in index_html
+    assert "Manage your AI appointments effortlessly" in index_html
+    assert "Innovation today, A smarter tomorrow." in index_html
+
+    assert "@media (max-width: 1200px)" in style_css
+    assert "width: 44px;\n  height: 44px;" in style_css
+    assert "outline: 2px solid #C2410C;" in style_css
+    assert ".workspace-banner {\n    display: none;\n  }" in style_css
+
+    assert "window.matchMedia(\"(min-width: 1201px)\")" in app_js
+    assert "window.innerWidth > 1200" in app_js

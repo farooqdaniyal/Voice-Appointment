@@ -225,6 +225,19 @@ document.addEventListener("DOMContentLoaded", () => {
   if (closeSummaryDrawer) closeSummaryDrawer.addEventListener("click", closeAllOverlays);
   if (drawerBackdrop) drawerBackdrop.addEventListener("click", closeAllOverlays);
 
+  const desktopMq = window.matchMedia("(min-width: 1201px)");
+  const handleBreakpointChange = (e) => {
+    if (e.matches) closeAllOverlays();
+  };
+  if (typeof desktopMq.addEventListener === "function") {
+    desktopMq.addEventListener("change", handleBreakpointChange);
+  }
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 1200 && ((leftSidebar && leftSidebar.classList.contains("open")) || (rightSummary && rightSummary.classList.contains("open")))) {
+      closeAllOverlays();
+    }
+  });
+
   function openModal(modalEl, triggerEl) {
     if (!modalEl) return;
     lastFocusedBeforeOverlay = triggerEl || document.activeElement;
