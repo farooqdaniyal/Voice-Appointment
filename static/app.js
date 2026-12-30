@@ -68,6 +68,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const helpWindowText = document.getElementById("helpWindowText");
 
   // Summary panel refs
+  const userSessionPill = document.getElementById("userSessionPill");
   const userPillName = document.getElementById("userPillName");
   const summaryHeaderTitle = document.getElementById("summaryHeaderTitle");
   const summaryHeaderSub = document.getElementById("summaryHeaderSub");
@@ -459,8 +460,10 @@ document.addEventListener("DOMContentLoaded", () => {
     const mode = isIdle ? "book" : String(state.mode || "book").toLowerCase();
     const isModify = mode === "reschedule" || mode === "cancel";
 
-    const hasName = Boolean(state.name);
-    if (userPillName) userPillName.textContent = hasName ? String(state.name) : "Guest";
+    const cleanName = state.name ? String(state.name).trim() : "";
+    const hasName = Boolean(cleanName);
+    if (userPillName) userPillName.textContent = hasName ? cleanName : "";
+    if (userSessionPill) userSessionPill.hidden = !hasName;
 
     if (summaryHeaderTitle) {
       summaryHeaderTitle.textContent =

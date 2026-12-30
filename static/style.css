@@ -313,21 +313,22 @@ button:focus-visible, input:focus-visible {
   gap: 12px;
   flex: 1;
   min-width: 0;
-  padding: 8px 14px;
+  padding: 8px 16px;
   border-radius: 14px;
-  border: 1px solid var(--border);
-  background: linear-gradient(90deg, #FFF7ED 0%, #FDF2F8 100%);
+  border: 1px solid #F3E4D4;
+  background: linear-gradient(90deg, #FFFDF9 0%, #FFF7EE 100%);
 }
 
 .workspace-badge {
   width: 34px;
   height: 34px;
   border-radius: 10px;
-  background: var(--brand-gradient);
+  background: linear-gradient(135deg, #F97316 0%, #EA580C 100%);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  box-shadow: 0 3px 10px rgba(234, 88, 12, 0.20);
 }
 
 .workspace-copy {
@@ -339,14 +340,14 @@ button:focus-visible, input:focus-visible {
 .workspace-title {
   font-size: 13.5px;
   font-weight: 700;
-  color: #1E293B;
+  color: #0F172A;
   line-height: 1.2;
   white-space: nowrap;
 }
 
 .workspace-subtitle {
   font-size: 11.5px;
-  color: #64748B;
+  color: #475569;
   line-height: 1.25;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -355,10 +356,11 @@ button:focus-visible, input:focus-visible {
 
 .workspace-tagline {
   margin-left: auto;
-  font-size: 11.5px;
-  font-weight: 600;
-  font-style: italic;
-  color: #64748B;
+  padding-left: 16px;
+  font-size: 12px;
+  font-weight: 500;
+  font-style: normal;
+  color: #475569;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -414,6 +416,10 @@ button:focus-visible, input:focus-visible {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.user-pill[hidden] {
+  display: none;
 }
 
 .user-pill {
