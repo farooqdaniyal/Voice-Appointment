@@ -971,3 +971,88 @@ def test_config_and_slots_out_of_40_day_window(test_setup):
     d_over = r_over.json()
     assert d_over["success"] is False
     assert max_booking_date().isoformat() in d_over["message"]
+
+
+def test_chat_booking_state_per_step_and_reset_after_confirm_or_cancel(test_setup):
+    """booking_state tracks each step accurately, resets after confirm/cancel, and never bypasses yes gate."""
+    from app.agent import Agent
+    from app.tools import get_now_pkt
+    from tests.test_agent import FakeGroqClient
+
+    client, _, _ = test_setup
+    real_agent = Agent(client=FakeGroqClient([]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+    d1 = (get_now_pkt().date() + timedelta(days=3)).isoformat()
+
+    r1 = client.post("/chat", json={"message": "I want to book an appointment"})
+    sid = r1.json()["session_id"]
+    bs1 = r1.json()["booking_state"]
+    assert bs1["step"] == "name"
+    assert bs1["pending_confirmation"] is False
+
+    r2 = client.post("/chat", json={"session_id": sid, "message": "Zain Ali"})
+    bs2 = r2.json()["booking_state"]
+    assert bs2["step"] == "service"
+    assert bs2["name"] == "Zain Ali"
+
+    r3 = client.post("/chat", json={"session_id": sid, "message": "RAG Systems"})
+    assert r3.json()["booking_state"]["step"] == "date"
+    assert r3.json()["booking_state"]["service"] == "RAG Systems"
+
+    r4 = client.post("/chat", json={"session_id": sid, "message": d1})
+    assert r4.json()["booking_state"]["step"] == "time"
+    assert r4.json()["booking_state"]["date"] == d1
+
+    r5 = client.post("/chat", json={"session_id": sid, "message": "13:00"})
+    bs5 = r5.json()["booking_state"]
+    assert bs5["step"] == "phone"
+    assert bs5["time_slot"] == "13:00"
+    assert "1:00 PM" in bs5["time_display"]
+
+    r6 = client.post("/chat", json={"session_id": sid, "message": "03001234567"})
+    assert r6.json()["booking_state"]["step"] == "email"
+
+    r7 = client.post("/chat", json={"session_id": sid, "message": "zain@example.com"})
+    bs7 = r7.json()["booking_state"]
+    assert bs7["step"] == "confirm"
+    assert bs7["pending_confirmation"] is True
+    assert r7.json()["booking"] is None
+
+    # Confirm via 'yes' resets booking_state back to idle
+    r8 = client.post("/chat", json={"session_id": sid, "message": "yes"})
+    assert r8.json()["booking"] is not None
+    bs8 = r8.json()["booking_state"]
+    assert bs8["step"] == "idle"
+    assert bs8["phone"] is None
+    assert bs8["email"] is None
+
+    # Start and cancel resets booking_state
+    r_c1 = client.post("/chat", json={"session_id": sid, "message": "I want to book an appointment"})
+    assert r_c1.json()["booking_state"]["step"] == "name"
+    r_c2 = client.post("/chat", json={"session_id": sid, "message": "start over"})
+    assert r_c2.json()["booking_state"]["step"] == "idle"
+
+
+def test_frontend_three_column_ui_and_privacy_contract():
+    """Verify 3-column HTML/CSS/JS contract, /config calendar bounds, no PII in storage, and XSS safety."""
+    root = Path(__file__).resolve().parent.parent
+    index_html = (root / "static" / "index.html").read_text(encoding="utf-8")
+    app_js = (root / "static" / "app.js").read_text(encoding="utf-8")
+    style_css = (root / "static" / "style.css").read_text(encoding="utf-8")
+
+    assert 'id="leftSidebar"' in index_html
+    assert 'id="rightSummary"' in index_html
+    assert 'id="summaryConfirmBtn"' in index_html
+    assert 'id="navManage"' in index_html
+    assert 'id="navServices"' in index_html
+    assert 'id="navHelp"' in index_html
+    assert "Phone and email are masked in our logs." in index_html
+
+    assert "localStorage" not in app_js
+    assert "document.cookie" not in app_js
+    assert "summaryConfirmBtn.disabled = !allReady" in app_js
+    assert "updateBookingSummaryPanel(data.booking_state)" in app_js
+
+    assert "linear-gradient(90deg, #D9480F, #C2185B)" in style_css
+    assert "grid-template-columns: 240px minmax(0, 1fr) 310px" in style_css
+    assert "prefers-reduced-motion" in style_css

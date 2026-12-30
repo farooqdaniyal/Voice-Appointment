@@ -29,7 +29,13 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.agent import Agent
-from app.validation import BOOKING_WINDOW_DAYS, max_booking_date, today_pkt
+from app.validation import (
+    BOOKING_WINDOW_DAYS,
+    SERVICE_DESCRIPTIONS,
+    SERVICES,
+    max_booking_date,
+    today_pkt,
+)
 from app.database import (
     create_security_event,
     get_admin_stats,
@@ -244,6 +250,10 @@ async def get_public_config():
         "min_date": today_pkt().isoformat(),
         "max_date": max_booking_date().isoformat(),
         "timezone": "PKT",
+        "services": [
+            {"name": s, "description": SERVICE_DESCRIPTIONS.get(s, "")}
+            for s in SERVICES
+        ],
     }
 
 
@@ -365,6 +375,7 @@ async def chat_endpoint(
         ui_hint=result.get("ui_hint"),
         options=result.get("options"),
         slot_picker=result.get("slot_picker"),
+        booking_state=result.get("booking_state"),
     )
 
 

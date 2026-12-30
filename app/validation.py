@@ -25,6 +25,14 @@ SERVICES: Tuple[str, ...] = (
     "Workflow Automation",
 )
 
+SERVICE_DESCRIPTIONS: Dict[str, str] = {
+    "Custom AI Solutions": "Tailored machine learning models and AI systems built for your business workflows.",
+    "RAG Systems": "Retrieval-augmented generation pipelines grounded in your private documents and knowledge base.",
+    "Agentic Workflows": "Autonomous multi-step AI agents that plan, use tools, and complete complex tasks safely.",
+    "Full-Stack Web Dev": "Production web applications, APIs, and responsive user interfaces engineered end-to-end.",
+    "Workflow Automation": "Automated integrations connecting your CRM, notifications, and internal tools.",
+}
+
 # Single source of truth for business hours, slot duration, and advance booking window (PKT)
 SLOT_MINUTES = 60
 BUSINESS_START = "11:00"

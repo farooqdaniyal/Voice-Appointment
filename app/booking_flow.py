@@ -584,6 +584,34 @@ class BookingFlowManager:
         snap = self.get_state_snapshot(session_id)
         return bool(snap and snap.active)
 
+    def get_booking_state_dict(self, session_id: str) -> Dict[str, Any]:
+        """Return sanitized session booking_state dict for the UI summary panel."""
+        snap = self.get_state_snapshot(session_id)
+        if not snap or not snap.active:
+            return {
+                "step": "idle",
+                "service": None,
+                "date": None,
+                "time_slot": None,
+                "time_display": None,
+                "name": None,
+                "phone": None,
+                "email": None,
+                "pending_confirmation": False,
+            }
+        step = "confirm" if snap.pending_confirmation else (snap.expected_field or "service")
+        return {
+            "step": step,
+            "service": snap.service,
+            "date": snap.date,
+            "time_slot": snap.time,
+            "time_display": format_slot_range(snap.time) if snap.time else None,
+            "name": snap.name,
+            "phone": snap.phone,
+            "email": snap.email,
+            "pending_confirmation": bool(snap.pending_confirmation),
+        }
+
     @staticmethod
     def _clear_state_fields(state: BookingState) -> None:
         state.active = False

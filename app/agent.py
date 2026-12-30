@@ -2295,6 +2295,7 @@ class Agent:
             "ui_hint": ui_hint,
             "options": ui_options,
             "slot_picker": slot_picker,
+            "booking_state": self.booking_flow.get_booking_state_dict(session_id),
         }
 
 

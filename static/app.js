@@ -2,10 +2,7 @@
  * Apex AI Solutions — Customer Chat UI
  * Voice & Text-Controlled AI Appointment Agent
  * XSS-Safe: textContent only for user/model/API text. Never innerHTML for data.
- *
- * NOTE: getUserMedia requires a secure context (localhost or HTTPS).
- * On plain HTTP origins other than localhost the browser blocks mic access.
- * Text chat continues to work normally in that case.
+ * Privacy: phone/email live only in memory for the current session; never persisted to storage.
  */
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -21,18 +18,19 @@ document.addEventListener("DOMContentLoaded", () => {
   const recordingStatus = document.getElementById("recordingStatus");
   const recordingTimer = document.getElementById("recordingTimer");
   const sendBtn = document.getElementById("sendBtn");
-  const statusBadge = document.getElementById("statusBadge");
+  const statusDot = document.getElementById("statusDot");
   const statusText = document.getElementById("statusText");
   const heroCard = document.getElementById("heroCard");
+  const servicePills = document.getElementById("servicePills");
+  const centerScroll = document.querySelector(".center-scroll");
 
-  // Quick-action buttons
+  // Quick-action pills
   const qaBook = document.getElementById("qaBook");
   const qaSlots = document.getElementById("qaSlots");
   const qaCancel = document.getElementById("qaCancel");
   const qaReschedule = document.getElementById("qaReschedule");
-  const servicePills = document.getElementById("servicePills");
 
-  // Slot picker
+  // Slot picker + mini calendar
   const slotPicker = document.getElementById("slotPicker");
   const slotDateInput = document.getElementById("slotDateInput");
   const slotCheckBtn = document.getElementById("slotCheckBtn");
@@ -42,97 +40,367 @@ document.addEventListener("DOMContentLoaded", () => {
   const slotActionRow = document.getElementById("slotActionRow");
   const slotSelectedText = document.getElementById("slotSelectedText");
   const slotBookBtn = document.getElementById("slotBookBtn");
+  const calPrevMonth = document.getElementById("calPrevMonth");
+  const calNextMonth = document.getElementById("calNextMonth");
+  const calMonthLabel = document.getElementById("calMonthLabel");
+  const miniCalGrid = document.getElementById("miniCalGrid");
+
+  // Sidebar, drawers & modals
+  const leftSidebar = document.getElementById("leftSidebar");
+  const rightSummary = document.getElementById("rightSummary");
+  const drawerBackdrop = document.getElementById("drawerBackdrop");
+  const openLeftDrawer = document.getElementById("openLeftDrawer");
+  const closeLeftDrawer = document.getElementById("closeLeftDrawer");
+  const openSummaryDrawer = document.getElementById("openSummaryDrawer");
+  const closeSummaryDrawer = document.getElementById("closeSummaryDrawer");
+  const navChat = document.getElementById("navChat");
+  const navManage = document.getElementById("navManage");
+  const navServices = document.getElementById("navServices");
+  const navHelp = document.getElementById("navHelp");
+  const promoExploreBtn = document.getElementById("promoExploreBtn");
+  const voiceRepliesToggle = document.getElementById("voiceRepliesToggle");
+  const voiceToggleState = document.getElementById("voiceToggleState");
+  const servicesModal = document.getElementById("servicesModal");
+  const closeServicesModal = document.getElementById("closeServicesModal");
+  const servicesModalList = document.getElementById("servicesModalList");
+  const helpModal = document.getElementById("helpModal");
+  const closeHelpModal = document.getElementById("closeHelpModal");
+  const helpWindowText = document.getElementById("helpWindowText");
+
+  // Summary panel refs
+  const userPillName = document.getElementById("userPillName");
+  const summaryStepper = document.getElementById("summaryStepper");
+  const summaryServiceName = document.getElementById("summaryServiceName");
+  const summaryServiceDesc = document.getElementById("summaryServiceDesc");
+  const summaryName = document.getElementById("summaryName");
+  const summaryDate = document.getElementById("summaryDate");
+  const summaryTime = document.getElementById("summaryTime");
+  const summaryPhone = document.getElementById("summaryPhone");
+  const summaryEmail = document.getElementById("summaryEmail");
+  const summaryConfirmBtn = document.getElementById("summaryConfirmBtn");
+
+  // =========================================================================
+  // Session state (only session_id stored; never PII)
+  // =========================================================================
+  const SESSION_KEY = "appointment_agent_session_id";
+  let sessionId = sessionStorage.getItem(SESSION_KEY) || null;
+  let currentAudio = null;
+  let voiceRepliesEnabled = true;
   let selectedCheckSlot = null;
   let selectedCheckDate = null;
   let isBookingHandoff = false;
+  let isConfirmSubmitting = false;
+  let cachedBookingConfig = null;
+  let calViewYear = null;
+  let calViewMonth = null; // 0-indexed
 
   // =========================================================================
-  // Session storage
+  // Config & Health
   // =========================================================================
-  const SESSION_KEY = "appointment_agent_session_id";
-  let sessionId = sessionStorage.getItem(SESSION_KEY);
-
-  // =========================================================================
-  // Hero card — hide once first user message is sent
-  // =========================================================================
-  let heroHidden = false;
-
-  function hideHero() {
-    if (!heroHidden && heroCard) {
-      heroCard.style.display = "none";
-      heroCard.setAttribute("aria-hidden", "true");
-      heroHidden = true;
-    }
+  async function loadBookingConfig() {
+    if (cachedBookingConfig) return cachedBookingConfig;
+    try {
+      const r = await fetch("/config", { cache: "no-store" });
+      if (r.ok) {
+        cachedBookingConfig = await r.json();
+        populateServicesModal(cachedBookingConfig.services || []);
+        if (helpWindowText && cachedBookingConfig.booking_window_days) {
+          helpWindowText.textContent = `Appointments can be booked from ${cachedBookingConfig.min_date} up to ${cachedBookingConfig.max_date} (${cachedBookingConfig.booking_window_days} days ahead, PKT).`;
+        }
+        return cachedBookingConfig;
+      }
+    } catch (_) { }
+    return null;
   }
 
-  // =========================================================================
-  // Health check (with 5s timeout so badge never hangs on "Checking...")
-  // =========================================================================
+  function getServiceDescription(name) {
+    if (cachedBookingConfig && Array.isArray(cachedBookingConfig.services)) {
+      const match = cachedBookingConfig.services.find((s) => s.name === name);
+      if (match && match.description) return match.description;
+    }
+    return "Selected service for your appointment.";
+  }
+
   async function checkHealth() {
-    if (!statusBadge || !statusText) return;
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-    const timeoutId = controller ? setTimeout(() => controller.abort(), 5000) : null;
     try {
-      const r = await fetch("/health", {
-        cache: "no-store",
-        signal: controller ? controller.signal : undefined,
-      });
-      if (!r.ok) {
-        statusBadge.className = "status-badge offline";
-        statusText.textContent = "Offline";
-        return;
-      }
-      const d = await r.json();
-      if (d && d.status === "healthy") {
-        statusBadge.className = "status-badge online";
-        statusText.textContent = "Online";
+      const res = await fetch("/health");
+      if (!res.ok) throw new Error("Unhealthy");
+      const data = await res.json();
+      if (data.status === "healthy") {
+        statusDot.className = data.degraded ? "status-dot degraded" : "status-dot";
+        statusText.textContent = data.degraded ? "Degraded" : "Online";
       } else {
-        statusBadge.className = "status-badge offline";
-        statusText.textContent = "Offline";
+        statusDot.className = "status-dot degraded";
+        statusText.textContent = "Degraded";
       }
-    } catch {
-      statusBadge.className = "status-badge offline";
+    } catch (_) {
+      statusDot.className = "status-dot offline";
       statusText.textContent = "Offline";
-    } finally {
-      if (timeoutId) clearTimeout(timeoutId);
     }
   }
   checkHealth();
+  loadBookingConfig();
 
   // =========================================================================
-  // Utilities
+  // Drawers & Modals (Focus Trap + Esc + aria-expanded)
   // =========================================================================
-  function scrollToBottom() {
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+  let lastFocusedBeforeOverlay = null;
+
+  function closeAllOverlays() {
+    if (leftSidebar) leftSidebar.classList.remove("open");
+    if (rightSummary) rightSummary.classList.remove("open");
+    if (openLeftDrawer) openLeftDrawer.setAttribute("aria-expanded", "false");
+    if (openSummaryDrawer) openSummaryDrawer.setAttribute("aria-expanded", "false");
+    if (drawerBackdrop) drawerBackdrop.hidden = true;
+    if (servicesModal) servicesModal.hidden = true;
+    if (helpModal) helpModal.hidden = true;
+    if (lastFocusedBeforeOverlay && typeof lastFocusedBeforeOverlay.focus === "function") {
+      lastFocusedBeforeOverlay.focus();
+      lastFocusedBeforeOverlay = null;
+    }
   }
 
+  function trapKeydown(container, event) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeAllOverlays();
+      return;
+    }
+    if (event.key !== "Tab" || !container) return;
+    const focusables = Array.from(
+      container.querySelectorAll('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')
+    ).filter((el) => el.offsetParent !== null);
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  if (openLeftDrawer && leftSidebar) {
+    openLeftDrawer.addEventListener("click", () => {
+      lastFocusedBeforeOverlay = openLeftDrawer;
+      closeAllOverlays();
+      leftSidebar.classList.add("open");
+      openLeftDrawer.setAttribute("aria-expanded", "true");
+      if (drawerBackdrop) drawerBackdrop.hidden = false;
+      if (closeLeftDrawer) closeLeftDrawer.focus();
+    });
+    leftSidebar.addEventListener("keydown", (e) => {
+      if (leftSidebar.classList.contains("open")) trapKeydown(leftSidebar, e);
+    });
+  }
+
+  if (closeLeftDrawer) closeLeftDrawer.addEventListener("click", closeAllOverlays);
+
+  if (openSummaryDrawer && rightSummary) {
+    openSummaryDrawer.addEventListener("click", () => {
+      lastFocusedBeforeOverlay = openSummaryDrawer;
+      closeAllOverlays();
+      rightSummary.classList.add("open");
+      openSummaryDrawer.setAttribute("aria-expanded", "true");
+      if (drawerBackdrop) drawerBackdrop.hidden = false;
+      if (closeSummaryDrawer) closeSummaryDrawer.focus();
+    });
+    rightSummary.addEventListener("keydown", (e) => {
+      if (rightSummary.classList.contains("open")) trapKeydown(rightSummary, e);
+    });
+  }
+
+  if (closeSummaryDrawer) closeSummaryDrawer.addEventListener("click", closeAllOverlays);
+  if (drawerBackdrop) drawerBackdrop.addEventListener("click", closeAllOverlays);
+
+  function openModal(modalEl, triggerEl) {
+    if (!modalEl) return;
+    lastFocusedBeforeOverlay = triggerEl || document.activeElement;
+    closeAllOverlays();
+    modalEl.hidden = false;
+    const closeBtn = modalEl.querySelector(".drawer-close-btn");
+    if (closeBtn) closeBtn.focus();
+  }
+
+  if (servicesModal) {
+    servicesModal.addEventListener("keydown", (e) => trapKeydown(servicesModal, e));
+    servicesModal.addEventListener("click", (e) => {
+      if (e.target === servicesModal) closeAllOverlays();
+    });
+  }
+  if (helpModal) {
+    helpModal.addEventListener("keydown", (e) => trapKeydown(helpModal, e));
+    helpModal.addEventListener("click", (e) => {
+      if (e.target === helpModal) closeAllOverlays();
+    });
+  }
+  if (closeServicesModal) closeServicesModal.addEventListener("click", closeAllOverlays);
+  if (closeHelpModal) closeHelpModal.addEventListener("click", closeAllOverlays);
+
+  function populateServicesModal(services) {
+    if (!servicesModalList) return;
+    servicesModalList.textContent = "";
+    const list = Array.isArray(services) && services.length > 0
+      ? services
+      : Array.from(document.querySelectorAll(".service-pill")).map((el) => ({
+          name: el.getAttribute("data-service"),
+          description: "",
+        }));
+    list.forEach((svc) => {
+      if (!svc || !svc.name) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "modal-service-btn";
+      btn.setAttribute("data-modal-service", String(svc.name));
+
+      const title = document.createElement("strong");
+      title.textContent = String(svc.name);
+      btn.appendChild(title);
+
+      if (svc.description) {
+        const desc = document.createElement("span");
+        desc.textContent = String(svc.description);
+        btn.appendChild(desc);
+      }
+
+      btn.addEventListener("click", async () => {
+        closeAllOverlays();
+        await sendMessage(`I'd like to book an appointment for ${String(svc.name)}.`);
+      });
+      servicesModalList.appendChild(btn);
+    });
+  }
+  populateServicesModal([]);
+
+  // Sidebar navigation handlers
+  function setActiveNav(btn) {
+    [navChat, navManage, navServices, navHelp].forEach((n) => {
+      if (!n) return;
+      n.classList.toggle("active", n === btn);
+      if (n === btn) n.setAttribute("aria-current", "page");
+      else n.removeAttribute("aria-current");
+    });
+  }
+
+  if (navChat) {
+    navChat.addEventListener("click", () => {
+      setActiveNav(navChat);
+      closeAllOverlays();
+      if (messageInput) messageInput.focus();
+    });
+  }
+
+  if (navManage) {
+    navManage.addEventListener("click", async () => {
+      setActiveNav(navManage);
+      closeAllOverlays();
+      await sendMessage("I want to reschedule or cancel my appointment");
+    });
+  }
+
+  if (navServices) {
+    navServices.addEventListener("click", async () => {
+      setActiveNav(navServices);
+      await loadBookingConfig();
+      openModal(servicesModal, navServices);
+    });
+  }
+
+  if (promoExploreBtn) {
+    promoExploreBtn.addEventListener("click", async () => {
+      await loadBookingConfig();
+      openModal(servicesModal, promoExploreBtn);
+    });
+  }
+
+  if (navHelp) {
+    navHelp.addEventListener("click", async () => {
+      setActiveNav(navHelp);
+      await loadBookingConfig();
+      openModal(helpModal, navHelp);
+    });
+  }
+
+  if (voiceRepliesToggle) {
+    voiceRepliesToggle.addEventListener("click", () => {
+      voiceRepliesEnabled = !voiceRepliesEnabled;
+      voiceRepliesToggle.setAttribute("aria-pressed", voiceRepliesEnabled ? "true" : "false");
+      if (voiceToggleState) voiceToggleState.textContent = voiceRepliesEnabled ? "On" : "Off";
+      if (!voiceRepliesEnabled) {
+        if (currentAudio) {
+          currentAudio.pause();
+          currentAudio = null;
+        }
+        if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      }
+    });
+  }
+
+  // =========================================================================
+  // Helpers
+  // =========================================================================
   function formatTime() {
     return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
 
-  /** Convert "13:00" → "1:00 PM", "09:30" → "9:30 AM" */
-  function formatTo12h(t) {
-    const [h, m] = t.split(":").map(Number);
-    const ampm = h < 12 ? "AM" : "PM";
-    const hour = h % 12 || 12;
-    return `${hour}:${String(m).padStart(2, "0")} ${ampm}`;
+  function formatTo12h(time24) {
+    if (!time24 || !time24.includes(":")) return time24;
+    const [hStr, mStr] = time24.split(":");
+    const h = parseInt(hStr, 10);
+    const suffix = h >= 12 ? "PM" : "AM";
+    const h12 = h % 12 || 12;
+    return `${h12}:${mStr} ${suffix}`;
   }
 
-  /** Build the assistant avatar element (inline SVG, no external images) */
-  function makeAssistantAvatar() {
-    const av = document.createElement("div");
-    av.className = "assistant-avatar";
-    av.setAttribute("aria-hidden", "true");
-    // Robot face SVG — matches hero avatar, scaled for 30px circle
-    av.innerHTML =
-      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="white"' +
-      ' stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-      '<path d="M12 2a4 4 0 0 1 4 4v2H8V6a4 4 0 0 1 4-4z"/>' +
-      '<rect x="4" y="8" width="16" height="12" rx="3"/>' +
-      '<circle cx="9" cy="14" r="1.5" fill="white" stroke="none"/>' +
-      '<circle cx="15" cy="14" r="1.5" fill="white" stroke="none"/>' +
-      '</svg>';
-    return av;
+  function scrollToBottom() {
+    if (centerScroll) {
+      centerScroll.scrollTop = centerScroll.scrollHeight;
+    }
+  }
+
+  function hideHero() {
+    if (heroCard && heroCard.style.display !== "none") {
+      heroCard.style.display = "none";
+      heroCard.setAttribute("aria-hidden", "true");
+    }
+  }
+
+  function setInputsLocked(locked) {
+    if (messageInput) messageInput.disabled = locked;
+    if (sendBtn) sendBtn.disabled = locked;
+    if (voiceBtn) voiceBtn.disabled = locked;
+  }
+
+  function showTyping(show) {
+    typingIndicator.style.display = show ? "flex" : "none";
+    typingIndicator.setAttribute("aria-hidden", show ? "false" : "true");
+    if (show) scrollToBottom();
+  }
+
+  function playBase64Audio(b64, mime) {
+    if (!b64 || !voiceRepliesEnabled) return;
+    try {
+      if (currentAudio) {
+        currentAudio.pause();
+        currentAudio = null;
+      }
+      const audio = new Audio(`data:${mime || "audio/mpeg"};base64,${b64}`);
+      currentAudio = audio;
+      audio.play().catch(() => { });
+    } catch (_) { }
+  }
+
+  function speakFallback(text) {
+    if (!voiceRepliesEnabled) return;
+    if (!("speechSynthesis" in window) || !text) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.rate = 1.0;
+      window.speechSynthesis.speak(utter);
+    } catch (_) { }
   }
 
   function disableOlderChoiceCards() {
@@ -145,11 +413,94 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  /**
-   * Safely append a text message bubble.
-   * CRITICAL XSS DEFENSE: uses textContent for ALL user/model/API text.
-   * Returns { bubble, contentCol } so caller can append extra elements directly under the bubble.
-   */
+  // =========================================================================
+  // Booking Summary Panel Updater (Session-only, never persisted)
+  // =========================================================================
+  function setSummaryField(el, val) {
+    if (!el) return;
+    if (val) {
+      el.textContent = String(val);
+      el.classList.remove("waiting");
+    } else {
+      el.textContent = "Waiting for you";
+      el.classList.add("waiting");
+    }
+  }
+
+  function updateBookingSummaryPanel(bs) {
+    const state = bs || {};
+    const hasName = Boolean(state.name);
+    if (userPillName) userPillName.textContent = hasName ? String(state.name) : "Guest";
+
+    if (summaryServiceName) {
+      summaryServiceName.textContent = state.service ? String(state.service) : "Waiting for you";
+    }
+    if (summaryServiceDesc) {
+      summaryServiceDesc.textContent = state.service
+        ? getServiceDescription(state.service)
+        : "Choose a service to begin your booking.";
+    }
+
+    setSummaryField(summaryName, state.name);
+    setSummaryField(summaryDate, state.date);
+    setSummaryField(summaryTime, state.time_display || state.time_slot);
+    setSummaryField(summaryPhone, state.phone);
+    setSummaryField(summaryEmail, state.email);
+
+    // 4-step stepper: 0=Service, 1=Date&Time, 2=Contact, 3=Confirm
+    const stepDone = [
+      Boolean(state.service),
+      Boolean(state.date && state.time_slot),
+      Boolean(state.name && state.phone && state.email),
+      Boolean(state.step === "done"),
+    ];
+    let currentIdx = stepDone.findIndex((d) => !d);
+    if (currentIdx === -1) currentIdx = 3;
+
+    if (summaryStepper) {
+      summaryStepper.querySelectorAll(".stepper-item").forEach((item, idx) => {
+        const circle = item.querySelector(".stepper-circle");
+        item.classList.remove("done", "active");
+        if (stepDone[idx]) {
+          item.classList.add("done");
+          if (circle) circle.textContent = "✓";
+        } else {
+          if (circle) circle.textContent = String(idx + 1);
+          if (idx === currentIdx) item.classList.add("active");
+        }
+      });
+    }
+
+    const allReady = Boolean(
+      state.pending_confirmation &&
+      state.name &&
+      state.service &&
+      state.date &&
+      state.time_slot &&
+      state.phone &&
+      state.email
+    );
+    if (summaryConfirmBtn) {
+      summaryConfirmBtn.disabled = !allReady || isConfirmSubmitting;
+    }
+  }
+
+  if (summaryConfirmBtn) {
+    summaryConfirmBtn.addEventListener("click", async () => {
+      if (summaryConfirmBtn.disabled || isConfirmSubmitting) return;
+      isConfirmSubmitting = true;
+      summaryConfirmBtn.disabled = true;
+      try {
+        await sendMessage("yes");
+      } finally {
+        isConfirmSubmitting = false;
+      }
+    });
+  }
+
+  // =========================================================================
+  // Message Rendering (XSS-safe textContent only)
+  // =========================================================================
   function appendMessage(sender, text) {
     disableOlderChoiceCards();
 
@@ -157,7 +508,11 @@ document.addEventListener("DOMContentLoaded", () => {
     wrapper.className = `message-wrapper ${sender}`;
 
     if (sender === "assistant") {
-      wrapper.appendChild(makeAssistantAvatar());
+      const av = document.createElement("div");
+      av.className = "assistant-avatar";
+      av.setAttribute("aria-hidden", "true");
+      av.textContent = "A";
+      wrapper.appendChild(av);
     }
 
     const contentCol = document.createElement("div");
@@ -166,16 +521,36 @@ document.addEventListener("DOMContentLoaded", () => {
     const bubble = document.createElement("div");
     bubble.className = "message-bubble";
 
-    const textEl = document.createElement("p");
-    textEl.className = "message-text";
-    textEl.textContent = text; // Safe — never innerHTML
+    if (sender === "user") {
+      const topRow = document.createElement("div");
+      topRow.className = "user-bubble-top";
+
+      const uIcon = document.createElement("span");
+      uIcon.className = "user-msg-icon";
+      uIcon.setAttribute("aria-hidden", "true");
+      uIcon.innerHTML =
+        '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>';
+
+      const textEl = document.createElement("p");
+      textEl.className = "message-text";
+      textEl.textContent = text;
+
+      topRow.appendChild(uIcon);
+      topRow.appendChild(textEl);
+      bubble.appendChild(topRow);
+    } else {
+      const textEl = document.createElement("p");
+      textEl.className = "message-text";
+      textEl.textContent = text;
+      bubble.appendChild(textEl);
+    }
 
     const timeEl = document.createElement("span");
     timeEl.className = "message-time";
     timeEl.textContent = formatTime();
-
-    bubble.appendChild(textEl);
     bubble.appendChild(timeEl);
+
     contentCol.appendChild(bubble);
     wrapper.appendChild(contentCol);
     chatMessages.appendChild(wrapper);
@@ -184,11 +559,6 @@ document.addEventListener("DOMContentLoaded", () => {
     return { bubble, contentCol };
   }
 
-  /**
-   * Render inline clickable service chips directly under an assistant bubble
-   * when driven by backend `ui_hint === "service_choice"`.
-   * XSS-safe: textContent only.
-   */
   function appendServiceChoiceCard(contentCol, options) {
     if (!contentCol || !Array.isArray(options) || options.length === 0) return;
 
@@ -209,7 +579,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = "inline-service-chip";
-      chip.textContent = String(serviceName); // textContent — XSS safe
+      chip.textContent = String(serviceName);
       chip.setAttribute("aria-label", `Select ${String(serviceName)}`);
 
       chip.addEventListener("click", async () => {
@@ -236,11 +606,6 @@ document.addEventListener("DOMContentLoaded", () => {
     scrollToBottom();
   }
 
-  /**
-   * Render inline clickable time slot chips directly under an assistant bubble
-   * when driven by backend `ui_hint === "time_choice"`.
-   * XSS-safe: textContent only, no JS time formatting.
-   */
   function appendTimeChoiceCard(contentCol, slotPickerData) {
     if (!contentCol || !slotPickerData || !Array.isArray(slotPickerData.slots) || slotPickerData.slots.length === 0) {
       return;
@@ -325,122 +690,63 @@ document.addEventListener("DOMContentLoaded", () => {
     scrollToBottom();
   }
 
-  /**
-   * Add a replay button (SVG play icon, no emoji) to an assistant bubble.
-   * XSS-safe: button text is a static string, audio data never rendered as HTML.
-   */
   function addReplayButton(bubble, audioB64, mime) {
     if (!audioB64) return;
     const btn = document.createElement("button");
     btn.className = "btn-replay";
     btn.type = "button";
     btn.setAttribute("aria-label", "Replay voice response");
-
-    // Inline SVG play icon
-    const icon = document.createElement("span");
-    icon.setAttribute("aria-hidden", "true");
-    icon.innerHTML =
-      '<svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" stroke="none">' +
-      '<polygon points="5,3 19,12 5,21"/>' +
-      "</svg>";
-    btn.appendChild(icon);
-
-    const label = document.createElement("span");
-    label.textContent = "Replay";
-    btn.appendChild(label);
-
-    btn.addEventListener("click", () => playBase64Audio(audioB64, mime));
+    btn.textContent = "Replay";
+    btn.addEventListener("click", () => {
+      const prev = voiceRepliesEnabled;
+      voiceRepliesEnabled = true;
+      playBase64Audio(audioB64, mime);
+      voiceRepliesEnabled = prev;
+    });
     bubble.appendChild(btn);
   }
 
-  /** Play base64 MP3 audio */
-  function playBase64Audio(b64, mime) {
-    try {
-      const audio = new Audio(`data:${mime || "audio/mpeg"};base64,${b64}`);
-      audio.play().catch(() => { });
-    } catch (_) { }
-  }
-
-  /** Fallback: browser speechSynthesis when no audio_base64 */
-  function speakFallback(text) {
-    if (!window.speechSynthesis || !text) return;
-    const utt = new SpeechSynthesisUtterance(text);
-    utt.rate = 1.0;
-    window.speechSynthesis.speak(utt);
-  }
-
-  /**
-   * Safely append a booking confirmation card.
-   * CRITICAL XSS DEFENSE: all fields set via textContent only.
-   */
   function appendBookingCard(booking) {
     if (!booking || !booking.reference_code) return;
 
     const card = document.createElement("div");
     card.className = "booking-card";
+    card.setAttribute("role", "region");
+    card.setAttribute("aria-label", "Appointment Confirmation");
 
-    // Header row
-    const header = document.createElement("div");
-    header.className = "booking-card-header";
+    const hdr = document.createElement("div");
+    hdr.className = "booking-card-header";
+    hdr.textContent = "Appointment Confirmed";
+    card.appendChild(hdr);
 
-    const title = document.createElement("span");
-    title.className = "booking-title";
-    title.textContent = "Appointment Confirmed";
-
-    const badge = document.createElement("span");
-    badge.className = "booking-ref-badge";
-    badge.textContent = booking.reference_code; // textContent — XSS safe
-
-    header.appendChild(title);
-    header.appendChild(badge);
-    card.appendChild(header);
-
-    function createRow(labelStr, valStr) {
-      const row = document.createElement("div");
-      row.className = "booking-detail-row";
-
-      const lbl = document.createElement("span");
-      lbl.className = "booking-label";
-      lbl.textContent = labelStr;
-
-      const val = document.createElement("span");
-      val.className = "booking-val";
-      val.textContent = valStr; // textContent — XSS safe
-
-      row.appendChild(lbl);
-      row.appendChild(val);
-      return row;
-    }
-
-    if (booking.service_type) card.appendChild(createRow("Service", booking.service_type));
-    if (booking.date) card.appendChild(createRow("Date", booking.date));
     const timeDisplay = booking.time_display || booking.time_slot;
-    if (timeDisplay) card.appendChild(createRow("Time", timeDisplay));
-    if (booking.rescheduled_from) card.appendChild(createRow("Rescheduled From", booking.rescheduled_from));
+    const rows = [
+      ["Reference", booking.reference_code],
+      ["Service", booking.service_type],
+      ["Date", booking.date],
+      ["Time", timeDisplay],
+    ];
+    if (booking.customer_name) rows.push(["Name", booking.customer_name]);
+    if (booking.customer_phone_masked) rows.push(["Phone", booking.customer_phone_masked]);
+
+    rows.forEach(([label, value]) => {
+      const row = document.createElement("div");
+      row.className = "booking-card-row";
+      const lblEl = document.createElement("span");
+      lblEl.className = "booking-card-label";
+      lblEl.textContent = label;
+      const valEl = document.createElement("span");
+      valEl.className = "booking-card-value";
+      valEl.textContent = value;
+      row.appendChild(lblEl);
+      row.appendChild(valEl);
+      card.appendChild(row);
+    });
 
     chatMessages.appendChild(card);
     scrollToBottom();
   }
 
-  /** Show/hide typing dots */
-  function showTyping(show) {
-    typingIndicator.style.display = show ? "flex" : "none";
-    if (show) scrollToBottom();
-  }
-
-  /** Lock/unlock all inputs during a request */
-  function setInputsLocked(locked) {
-    messageInput.disabled = locked;
-    sendBtn.disabled = locked;
-    voiceBtn.disabled = locked;
-    if (servicePills) {
-      servicePills.querySelectorAll(".service-pill").forEach((pill) => {
-        pill.disabled = locked;
-      });
-    }
-  }
-
-  /** User-friendly error messages for HTTP error codes */
   function handleErrorStatus(status, headers) {
     if (status === 429) {
       const retryAfter = (headers && headers.get("Retry-After")) || 5;
@@ -493,6 +799,7 @@ document.addEventListener("DOMContentLoaded", () => {
         appendTimeChoiceCard(contentCol, data.slot_picker);
       }
       if (data.booking) appendBookingCard(data.booking);
+      if (data.booking_state) updateBookingSummaryPanel(data.booking_state);
       escalationBanner.style.display = data.escalated ? "flex" : "none";
 
     } catch (_) {
@@ -503,9 +810,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // =========================================================================
-  // Text chat form submit
-  // =========================================================================
   if (chatForm) {
     chatForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -518,7 +822,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // =========================================================================
-  // 5 Service Pills — mark active and start live /chat flow
+  // 5 Service Cards — mark active and start live /chat flow
   // =========================================================================
   if (servicePills) {
     const pillButtons = Array.from(servicePills.querySelectorAll(".service-pill"));
@@ -535,7 +839,6 @@ document.addEventListener("DOMContentLoaded", () => {
           btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
         });
 
-        hideHero();
         await sendMessage(`I'd like to book an appointment for ${serviceName}.`);
       });
     });
@@ -545,43 +848,130 @@ document.addEventListener("DOMContentLoaded", () => {
   // Quick-action pill handlers
   // =========================================================================
   if (qaBook) {
-    qaBook.addEventListener("click", () => {
-      if (!messageInput) return;
-      messageInput.value = "I want to book an appointment";
-      messageInput.focus();
+    qaBook.addEventListener("click", async () => {
+      await sendMessage("I want to book an appointment");
     });
   }
 
   if (qaCancel) {
-    qaCancel.addEventListener("click", () => {
-      if (!messageInput) return;
-      messageInput.value = "I want to cancel my appointment";
-      messageInput.focus();
+    qaCancel.addEventListener("click", async () => {
+      await sendMessage("I want to cancel my appointment");
     });
   }
 
   if (qaReschedule) {
-    qaReschedule.addEventListener("click", () => {
-      if (!messageInput) return;
-      messageInput.value = "I want to reschedule my appointment";
-      messageInput.focus();
+    qaReschedule.addEventListener("click", async () => {
+      await sendMessage("I want to reschedule my appointment");
     });
   }
 
-  let cachedBookingConfig = null;
-  async function loadBookingConfig() {
-    if (cachedBookingConfig) return cachedBookingConfig;
-    try {
-      const r = await fetch("/config", { cache: "no-store" });
-      if (r.ok) {
-        cachedBookingConfig = await r.json();
-        return cachedBookingConfig;
+  // =========================================================================
+  // Mini Calendar + Check Slots Panel
+  // =========================================================================
+  function renderMiniCalendar(minIso, maxIso, selectedIso) {
+    if (!miniCalGrid || !calMonthLabel) return;
+    if (calViewYear === null || calViewMonth === null) {
+      const ref = selectedIso || minIso;
+      const parts = ref ? ref.split("-") : [];
+      if (parts.length === 3) {
+        calViewYear = parseInt(parts[0], 10);
+        calViewMonth = parseInt(parts[1], 10) - 1;
+      } else {
+        const now = new Date();
+        calViewYear = now.getFullYear();
+        calViewMonth = now.getMonth();
       }
-    } catch (_) { }
-    return null;
+    }
+
+    const monthDate = new Date(calViewYear, calViewMonth, 1);
+    calMonthLabel.textContent = monthDate.toLocaleString("en-US", { month: "long", year: "numeric" });
+
+    // Disable prev/next month arrows outside min/max bounds
+    const minYM = minIso ? minIso.slice(0, 7) : null;
+    const maxYM = maxIso ? maxIso.slice(0, 7) : null;
+    const curYM = `${calViewYear}-${String(calViewMonth + 1).padStart(2, "0")}`;
+    if (calPrevMonth) calPrevMonth.disabled = Boolean(minYM && curYM <= minYM);
+    if (calNextMonth) calNextMonth.disabled = Boolean(maxYM && curYM >= maxYM);
+
+    miniCalGrid.textContent = "";
+    const firstDow = monthDate.getDay();
+    const daysInMonth = new Date(calViewYear, calViewMonth + 1, 0).getDate();
+
+    for (let i = 0; i < firstDow; i++) {
+      const empty = document.createElement("span");
+      miniCalGrid.appendChild(empty);
+    }
+
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${calViewYear}-${String(calViewMonth + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mini-cal-day";
+      btn.textContent = String(d);
+      btn.dataset.date = iso;
+      btn.setAttribute("aria-label", iso);
+
+      const outOfBounds = Boolean((minIso && iso < minIso) || (maxIso && iso > maxIso));
+      if (outOfBounds) {
+        btn.disabled = true;
+      } else if (iso === selectedIso) {
+        btn.classList.add("selected");
+        btn.setAttribute("aria-pressed", "true");
+      }
+
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        slotDateInput.value = iso;
+        renderMiniCalendar(minIso, maxIso, iso);
+        fetchAndRenderSlots(iso);
+      });
+
+      btn.addEventListener("keydown", (e) => {
+        const keyOffsets = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7 };
+        const offset = keyOffsets[e.key];
+        if (!offset) return;
+        e.preventDefault();
+        const dt = new Date(`${iso}T00:00:00`);
+        dt.setDate(dt.getDate() + offset);
+        const nextIso = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+        if ((minIso && nextIso < minIso) || (maxIso && nextIso > maxIso)) return;
+        calViewYear = dt.getFullYear();
+        calViewMonth = dt.getMonth();
+        renderMiniCalendar(minIso, maxIso, selectedIso);
+        const target = miniCalGrid.querySelector(`button[data-date="${nextIso}"]`);
+        if (target) target.focus();
+      });
+
+      miniCalGrid.appendChild(btn);
+    }
   }
 
-  // Check Slots — toggle the date picker panel
+  if (calPrevMonth) {
+    calPrevMonth.addEventListener("click", () => {
+      if (calPrevMonth.disabled) return;
+      calViewMonth -= 1;
+      if (calViewMonth < 0) {
+        calViewMonth = 11;
+        calViewYear -= 1;
+      }
+      const cfg = cachedBookingConfig || {};
+      renderMiniCalendar(cfg.min_date, cfg.max_date, slotDateInput.value);
+    });
+  }
+
+  if (calNextMonth) {
+    calNextMonth.addEventListener("click", () => {
+      if (calNextMonth.disabled) return;
+      calViewMonth += 1;
+      if (calViewMonth > 11) {
+        calViewMonth = 0;
+        calViewYear += 1;
+      }
+      const cfg = cachedBookingConfig || {};
+      renderMiniCalendar(cfg.min_date, cfg.max_date, slotDateInput.value);
+    });
+  }
+
   qaSlots.addEventListener("click", async () => {
     const isOpen = slotPicker.style.display !== "none";
     if (isOpen) {
@@ -595,8 +985,11 @@ document.addEventListener("DOMContentLoaded", () => {
         if (cfg.max_date) slotDateInput.max = cfg.max_date;
         const base = new Date(`${cfg.min_date}T00:00:00`);
         base.setDate(base.getDate() + 1);
-        const nextIso = base.toISOString().split("T")[0];
+        const nextIso = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, "0")}-${String(base.getDate()).padStart(2, "0")}`;
         slotDateInput.value = (cfg.max_date && nextIso > cfg.max_date) ? cfg.min_date : nextIso;
+        calViewYear = null;
+        calViewMonth = null;
+        renderMiniCalendar(cfg.min_date, cfg.max_date, slotDateInput.value);
       } else {
         const today = new Date();
         const tomorrow = new Date(today);
@@ -604,18 +997,16 @@ document.addEventListener("DOMContentLoaded", () => {
         const toIso = (d) => d.toISOString().split("T")[0];
         slotDateInput.min = toIso(today);
         slotDateInput.value = toIso(tomorrow);
+        renderMiniCalendar(slotDateInput.min, null, slotDateInput.value);
       }
 
       slotPicker.style.display = "flex";
       qaSlots.classList.add("active");
       qaSlots.setAttribute("aria-expanded", "true");
-      slotDateInput.focus();
+      fetchAndRenderSlots(slotDateInput.value);
     }
   });
 
-  // =========================================================================
-  // Slot picker — fetch /slots/{date} and render chips
-  // =========================================================================
   function resetSlotSelection() {
     selectedCheckSlot = null;
     selectedCheckDate = null;
@@ -670,8 +1061,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return { status: "ok", slots: normalized, timezone: "PKT" };
   }
 
-  slotCheckBtn.addEventListener("click", async () => {
-    const dateStr = slotDateInput.value;
+  async function fetchAndRenderSlots(dateStr) {
     slotChips.textContent = "";
     resetSlotSelection();
     if (slotMetaRow) slotMetaRow.style.display = "none";
@@ -697,8 +1087,7 @@ document.addEventListener("DOMContentLoaded", () => {
         d = await r.json();
       } catch (_) { }
 
-      slotChips.textContent = ""; // clear loading msg
-
+      slotChips.textContent = "";
       const resolved = resolveSlotsResponse(r.ok, d);
 
       if (resolved.status === "error") {
@@ -735,7 +1124,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
       selectedCheckDate = dateStr;
 
-      // Render a chip per slot using server display strings (no JS time formatter)
       slots.forEach((slot) => {
         const chip = document.createElement("button");
         chip.type = "button";
@@ -783,7 +1171,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
         slotChips.appendChild(chip);
       });
-
     } catch (_) {
       slotChips.textContent = "";
       const err = document.createElement("span");
@@ -791,6 +1178,12 @@ document.addEventListener("DOMContentLoaded", () => {
       err.textContent = "Network error. Could not load slots.";
       slotChips.appendChild(err);
     }
+  }
+
+  slotCheckBtn.addEventListener("click", async () => {
+    const cfg = cachedBookingConfig || {};
+    renderMiniCalendar(cfg.min_date, cfg.max_date, slotDateInput.value);
+    await fetchAndRenderSlots(slotDateInput.value);
   });
 
   if (slotBookBtn) {
@@ -825,111 +1218,84 @@ document.addEventListener("DOMContentLoaded", () => {
   let recordingSeconds = 0;
   const MAX_RECORDING_SECONDS = 30;
 
-  /** Choose best supported MIME type for recording */
   function chooseMimeType() {
-    const candidates = [
-      "audio/webm;codecs=opus",
-      "audio/webm",
-      "audio/mp4",
-      "audio/ogg",
-    ];
-    for (const mt of candidates) {
-      if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(mt)) {
-        return mt;
-      }
-    }
+    if (typeof MediaRecorder === "undefined") return "";
+    if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) return "audio/webm;codecs=opus";
+    if (MediaRecorder.isTypeSupported("audio/webm")) return "audio/webm";
+    if (MediaRecorder.isTypeSupported("audio/mp4")) return "audio/mp4";
     return "";
   }
 
-  function mimeToExt(mime) {
-    if (mime.includes("ogg")) return "ogg";
-    if (mime.includes("mp4")) return "mp4";
-    return "webm";
-  }
-
-  function startRecordingTimer() {
-    recordingSeconds = 0;
-    recordingTimer.textContent = "0:00";
-    recordingStatus.style.display = "flex";
-    recordingTimerInterval = setInterval(() => {
-      recordingSeconds++;
-      const m = Math.floor(recordingSeconds / 60);
-      const s = String(recordingSeconds % 60).padStart(2, "0");
-      recordingTimer.textContent = `${m}:${s}`;
-      if (recordingSeconds >= MAX_RECORDING_SECONDS) stopRecording();
-    }, 1000);
-  }
-
-  function stopRecordingTimer() {
-    clearInterval(recordingTimerInterval);
-    recordingTimerInterval = null;
-    recordingStatus.style.display = "none";
+  function updateRecordingTimer() {
+    recordingSeconds += 1;
+    const mins = Math.floor(recordingSeconds / 60);
+    const secs = String(recordingSeconds % 60).padStart(2, "0");
+    recordingTimer.textContent = `${mins}:${secs}`;
+    if (recordingSeconds >= MAX_RECORDING_SECONDS) {
+      stopRecording();
+    }
   }
 
   async function startRecording() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      appendMessage("assistant", "Voice recording is not supported in this browser. Please type your message instead.");
+      appendMessage("assistant", "Microphone recording is not supported in this browser. Please type your message instead.");
       return;
     }
 
-    let stream;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (err) {
-      if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
-        appendMessage("assistant", "Microphone access was denied. Please allow mic permission in your browser settings. You can still type your messages.");
-      } else {
-        appendMessage("assistant", "Could not access your microphone. Please check your device settings and try again.");
-      }
-      return;
-    }
-
-    const mimeType = chooseMimeType();
-    const options = mimeType ? { mimeType } : {};
-    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = chooseMimeType();
+      const options = mimeType ? { mimeType } : {};
       mediaRecorder = new MediaRecorder(stream, options);
+      audioChunks = [];
+
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) audioChunks.push(e.data);
+      };
+
+      mediaRecorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        clearInterval(recordingTimerInterval);
+        recordingStatus.style.display = "none";
+        voiceBtn.classList.remove("recording");
+        voiceBtn.setAttribute("aria-label", "Record voice message");
+
+        const blobType = mimeType || "audio/webm";
+        const audioBlob = new Blob(audioChunks, { type: blobType });
+        if (audioBlob.size === 0) {
+          appendMessage("assistant", "No audio was captured. Please try speaking again.");
+          return;
+        }
+        const ext = blobType.includes("mp4") ? "mp4" : "webm";
+        await sendVoiceAudio(audioBlob, `voice.${ext}`);
+      };
+
+      mediaRecorder.start();
+      recordingSeconds = 0;
+      recordingTimer.textContent = "0:00";
+      recordingStatus.style.display = "flex";
+      voiceBtn.classList.add("recording");
+      voiceBtn.setAttribute("aria-label", "Stop recording");
+      recordingTimerInterval = setInterval(updateRecordingTimer, 1000);
     } catch (_) {
-      mediaRecorder = new MediaRecorder(stream);
+      appendMessage("assistant", "Microphone access was denied or unavailable. You can type your message below.");
     }
-
-    audioChunks = [];
-
-    mediaRecorder.addEventListener("dataavailable", (event) => {
-      if (event.data && event.data.size > 0) audioChunks.push(event.data);
-    });
-
-    mediaRecorder.addEventListener("stop", async () => {
-      stream.getTracks().forEach((t) => t.stop());
-      stopRecordingTimer();
-      const finalMime = mediaRecorder.mimeType || mimeType || "audio/webm";
-      const ext = mimeToExt(finalMime);
-      const blob = new Blob(audioChunks, { type: finalMime });
-      await sendVoiceBlob(blob, ext);
-    });
-
-    mediaRecorder.start();
-    voiceBtn.classList.add("recording");
-    voiceBtn.setAttribute("aria-label", "Stop recording");
-    voiceBtn.title = "Click to stop recording";
-    startRecordingTimer();
   }
 
   function stopRecording() {
-    if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
-    voiceBtn.classList.remove("recording");
-    voiceBtn.setAttribute("aria-label", "Record voice message");
-    voiceBtn.title = "Click to record voice message";
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      mediaRecorder.stop();
+    }
   }
 
-  /** Send recorded audio blob to /voice-chat */
-  async function sendVoiceBlob(blob, ext) {
+  async function sendVoiceAudio(blob, filename) {
     hideHero();
     setInputsLocked(true);
     showTyping(true);
 
     try {
       const formData = new FormData();
-      formData.append("audio", blob, `recording.${ext}`);
+      formData.append("audio", blob, filename);
       if (sessionId) formData.append("session_id", sessionId);
 
       const response = await fetch("/voice-chat", {
@@ -951,10 +1317,8 @@ document.addEventListener("DOMContentLoaded", () => {
         sessionStorage.setItem(SESSION_KEY, sessionId);
       }
 
-      // Show transcript as user bubble
       if (data.transcript) appendMessage("user", data.transcript);
 
-      // Show assistant reply + optional replay button
       const replyText = data.reply || "";
       const { bubble, contentCol } = appendMessage("assistant", replyText);
       if (data.ui_hint === "service_choice" && Array.isArray(data.options) && data.options.length > 0) {
@@ -971,6 +1335,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (data.booking) appendBookingCard(data.booking);
+      if (data.booking_state) updateBookingSummaryPanel(data.booking_state);
       escalationBanner.style.display = data.escalated ? "flex" : "none";
 
     } catch (_) {
@@ -981,7 +1346,6 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Toggle recording on mic button click
   voiceBtn.addEventListener("click", () => {
     if (mediaRecorder && mediaRecorder.state === "recording") {
       stopRecording();
@@ -989,5 +1353,4 @@ document.addEventListener("DOMContentLoaded", () => {
       startRecording();
     }
   });
-
 });
