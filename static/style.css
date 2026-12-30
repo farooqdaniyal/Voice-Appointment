@@ -3,21 +3,23 @@
    ========================================================================== */
 
 :root {
-  --bg-base: #FFFDFB;
+  --bg-base: #FFFDF9;
+  --bg-peach-soft: #FFF7EE;
   --brand-gradient: linear-gradient(90deg, #D9480F, #C2185B);
+  --brand-coral: linear-gradient(90deg, #EA580C, #D9480F);
   --brand-deco: linear-gradient(135deg, #FF7A00, #E91E63);
-  --text: #1E293B;
-  --muted: #64748B;
+  --text: #0F172A;
+  --muted: #475569;
   --card: #FFFFFF;
   --border: #F3E4D4;
   --orange: #F97316;
-  --orange-dark: #C2410C;
+  --orange-dark: #EA580C;
   --peach: #FFEDD5;
-  --pink-tint: #FDF2F8;
+  --pink-tint: #FFF1EE;
   --lavender-bubble: #F1F5F9;
   --success: #16A34A;
   --radius-card: 18px;
-  --shadow-soft: 0 6px 24px rgba(30, 41, 59, 0.06);
+  --shadow-soft: 0 6px 24px rgba(15, 23, 42, 0.05);
   --font-stack: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 }
 
@@ -163,17 +165,28 @@ button:focus-visible, input:focus-visible {
 }
 
 .nav-item.active {
-  background: var(--brand-gradient);
-  color: #FFFFFF;
-  font-weight: 600;
-  box-shadow: 0 4px 12px rgba(194, 24, 91, 0.22);
+  background: #FFEDD5;
+  color: #9A3412;
+  font-weight: 700;
+  border: 1px solid #FED7AA;
 }
 
 .sidebar-promo {
-  background: linear-gradient(135deg, #FFF7ED 0%, #FDF2F8 100%);
+  background: linear-gradient(135deg, #FFF7EE 0%, #FFF1EE 100%);
   border: 1px solid var(--border);
   border-radius: 16px;
   padding: 14px;
+}
+
+.promo-art {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: #FFEDD5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 8px;
 }
 
 .promo-title {
@@ -1316,7 +1329,7 @@ button:focus-visible, input:focus-visible {
 
 .summary-header-card {
   border-radius: 14px;
-  background: var(--brand-gradient);
+  background: linear-gradient(135deg, #EA580C 0%, #C2410C 100%);
   color: #FFFFFF;
   padding: 14px;
 }
@@ -1398,8 +1411,8 @@ button:focus-visible, input:focus-visible {
 
 .summary-service-card {
   border-radius: 14px;
-  background: var(--pink-tint);
-  border: 1px solid #FBCFE8;
+  background: #FFF1EE;
+  border: 1px solid #FED7AA;
   padding: 12px;
   display: flex;
   flex-direction: column;
@@ -1411,12 +1424,12 @@ button:focus-visible, input:focus-visible {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  color: #9D174D;
+  color: #9A3412;
 }
 
 .summary-service-name {
   font-size: 13.5px;
-  color: var(--text);
+  color: #0F172A;
 }
 
 .summary-service-desc {
@@ -1431,15 +1444,25 @@ button:focus-visible, input:focus-visible {
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
+  background: #FFFDF9;
 }
 
 .summary-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
+  display: grid;
+  grid-template-columns: 20px auto minmax(0, 1fr);
+  align-items: center;
   gap: 8px;
   font-size: 12px;
+}
+
+.summary-row-icon {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
 }
 
 .summary-row-label {
@@ -1456,7 +1479,7 @@ button:focus-visible, input:focus-visible {
 }
 
 .summary-row-val.waiting {
-  color: #94A3B8;
+  color: #64748B;
   font-weight: 500;
 }
 
@@ -1465,7 +1488,7 @@ button:focus-visible, input:focus-visible {
   padding: 11px 14px;
   border-radius: 12px;
   border: none;
-  background: var(--brand-gradient);
+  background: var(--brand-coral);
   color: #FFFFFF;
   font-family: var(--font-stack);
   font-size: 13px;
@@ -1495,12 +1518,13 @@ button:focus-visible, input:focus-visible {
   margin-top: auto;
   border-radius: 12px;
   padding: 12px;
-  background: linear-gradient(135deg, #1E293B 0%, #334155 100%);
+  background: linear-gradient(135deg, #0F172A 0%, #1E1B4B 100%);
   color: #FFFFFF;
   display: flex;
   flex-direction: column;
   gap: 2px;
   font-size: 12px;
+  text-align: center;
 }
 
 .summary-tagline-card span {

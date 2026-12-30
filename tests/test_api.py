@@ -1239,3 +1239,19 @@ def test_responsive_topbar_single_breakpoint_contract():
 
     assert "window.matchMedia(\"(min-width: 1201px)\")" in app_js
     assert "window.innerWidth > 1200" in app_js
+
+
+def test_summary_rows_each_have_one_svg_icon_and_label():
+    """Verify every summary row in book, reschedule, and cancel modes has 1 static SVG icon and label text."""
+    import re
+    root = Path(__file__).resolve().parent.parent
+    index_html = (root / "static" / "index.html").read_text(encoding="utf-8")
+
+    rows = re.findall(r'<div class="summary-row"[^>]*>(.*?)</div>', index_html, flags=re.DOTALL)
+    assert len(rows) == 7
+    expected_labels = ["Name", "Date", "Time (PKT)", "New date", "New time (PKT)", "Phone", "Email"]
+    for row_html, lbl in zip(rows, expected_labels):
+        assert row_html.count("<svg ") == 1
+        assert 'class="summary-row-icon"' in row_html
+        assert lbl in row_html
+        assert 'aria-hidden="true"' in row_html
