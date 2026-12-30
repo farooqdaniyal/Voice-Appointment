@@ -1814,6 +1814,7 @@ class Agent:
 
         top_intent = detect_top_level_intent(raw_user_text or "")
         is_escape_phrase = bool(_BOOKING_ESCAPE_RE.search(raw_user_text or ""))
+        was_booking_active = self.booking_flow.is_active(session_id)
         in_cancel_or_reschedule = bool(
             (self.modify_flow.is_active(session_id) and top_intent != "book")
             or (top_intent in ("reschedule", "cancel", "modify", "ref_code") and not is_escape_phrase)
@@ -2353,6 +2354,25 @@ class Agent:
             # Non-blocking log persistence
             pass
 
+        if ui_hint != "time_choice":
+            slot_picker = None
+        if ui_hint != "service_choice":
+            ui_options = None
+
+        is_booking_turn = (
+            self.booking_flow.is_active(session_id)
+            or was_booking_active
+            or booking_data is not None
+            or action == "book_slot"
+            or top_intent in ("book", "reschedule", "cancel", "modify", "ref_code")
+            or is_escape_phrase
+        )
+        booking_state_payload = (
+            self.booking_flow.get_booking_state_dict(session_id)
+            if is_booking_turn
+            else None
+        )
+
         return {
             "reply": final_reply,
             "escalated": turn_escalated,
@@ -2362,7 +2382,7 @@ class Agent:
             "ui_hint": ui_hint,
             "options": ui_options,
             "slot_picker": slot_picker,
-            "booking_state": self.booking_flow.get_booking_state_dict(session_id),
+            "booking_state": booking_state_payload,
         }
 
 

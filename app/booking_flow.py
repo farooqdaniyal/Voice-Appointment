@@ -125,12 +125,12 @@ _RESCHEDULE_OR_CANCEL_RE = re.compile(
 
 _BOOKING_INTENT_RE = re.compile(
     r"\b(?:"
-    r"book(?:\s+(?:an?\s+)?(?:appointment|consultation|slot|session|meeting))?|"
-    r"schedule\s+(?:an?\s+)?(?:appointment|consultation|session|meeting)|"
-    r"make\s+(?:an?\s+)?appointment|"
-    r"want\s+to\s+book|"
-    r"like\s+to\s+book|"
-    r"need\s+(?:an?\s+)?(?:appointment|consultation)|"
+    r"book(?:ing|in)?(?:\s+(?:an?\s+)?(?:appointment|apointment|appoinment|appointmnt|consultation|slot|session|meeting))?|"
+    r"schedule\s+(?:an?\s+)?(?:appointment|apointment|appoinment|consultation|session|meeting)|"
+    r"make\s+(?:an?\s+)?(?:appointment|apointment|appoinment)|"
+    r"want\s+to\s+book(?:ing|in)?|"
+    r"like\s+to\s+book(?:ing|in)?|"
+    r"need\s+(?:an?\s+)?(?:appointment|apointment|appoinment|consultation)|"
     r"booking\s+karni\s+hai|"
     r"appointment\s+(?:book|lena|leni|chahiye|karna|karni)|"
     r"book\s+(?:karna|karni|karwao|kar\s+do)|"

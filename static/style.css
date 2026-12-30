@@ -345,6 +345,13 @@ button:focus-visible, input:focus-visible {
   color: var(--text);
 }
 
+#userPillName {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .user-pill-avatar {
   width: 22px;
   height: 22px;

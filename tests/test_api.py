@@ -1056,3 +1056,40 @@ def test_frontend_three_column_ui_and_privacy_contract():
     assert "linear-gradient(90deg, #D9480F, #C2185B)" in style_css
     assert "grid-template-columns: 240px minmax(0, 1fr) 310px" in style_css
     assert "prefers-reduced-motion" in style_css
+    assert "#userPillName" in style_css
+    assert "latestChatReqId" in app_js
+
+
+def test_booking_typo_entry_and_name_step_no_slot_picker_and_summary_updates(test_setup):
+    """'booking appoinment' -> name prompt (no slot_picker, ui_hint=None); 'farooq' -> booking_state.name='farooq', step='service'."""
+    from app.agent import Agent
+    from tests.test_agent import FakeCompletionResponse, FakeGroqClient
+
+    client, _, _ = test_setup
+    real_agent = Agent(client=FakeGroqClient([FakeCompletionResponse(content="Hello! How can I help?")]))
+    app.dependency_overrides[get_agent] = lambda: real_agent
+
+    # Chit-chat outside booking flow returns booking_state=None (does not reset panel)
+    r_hi = client.post("/chat", json={"message": "hello"})
+    assert r_hi.status_code == 200
+    assert r_hi.json()["booking_state"] is None
+    assert r_hi.json()["slot_picker"] is None
+
+    # Typo entry: "booking appoinment" -> asks name, no slot_picker, ui_hint is None
+    r1 = client.post("/chat", json={"message": "booking appoinment"})
+    assert r1.status_code == 200
+    d1 = r1.json()
+    sid = d1["session_id"]
+    assert "full name" in d1["reply"].lower()
+    assert d1["ui_hint"] is None
+    assert d1["slot_picker"] is None
+    assert d1["booking_state"]["step"] == "name"
+
+    # Sending "farooq" -> booking_state.name == "farooq", step == "service", ui_hint == "service_choice", no slot_picker
+    r2 = client.post("/chat", json={"session_id": sid, "message": "farooq"})
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["ui_hint"] == "service_choice"
+    assert d2["slot_picker"] is None
+    assert d2["booking_state"]["name"] == "farooq"
+    assert d2["booking_state"]["step"] == "service"

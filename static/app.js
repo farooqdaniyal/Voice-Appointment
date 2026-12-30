@@ -91,6 +91,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let isBookingHandoff = false;
   let isConfirmSubmitting = false;
   let isSendingChat = false;
+  let latestChatReqId = 0;
   let cachedBookingConfig = null;
   let calViewYear = null;
   let calViewMonth = null; // 0-indexed
@@ -450,21 +451,38 @@ document.addEventListener("DOMContentLoaded", () => {
     setSummaryField(summaryPhone, state.phone);
     setSummaryField(summaryEmail, state.email);
 
-    // 4-step stepper: 0=Service, 1=Date&Time, 2=Contact, 3=Confirm
-    const stepDone = [
-      Boolean(state.service),
-      Boolean(state.date && state.time_slot),
-      Boolean(state.name && state.phone && state.email),
-      Boolean(state.step === "done"),
-    ];
-    let currentIdx = stepDone.findIndex((d) => !d);
-    if (currentIdx === -1) currentIdx = 3;
+    // 4-step stepper mapped explicitly from booking_state.step
+    const stepStr = String(state.step || "idle").toLowerCase();
+    let currentIdx = 0;
+    let allDone = false;
+    if (stepStr === "done") {
+      allDone = true;
+      currentIdx = 4;
+    } else if (stepStr === "confirm" || stepStr === "confirmation") {
+      currentIdx = 3;
+    } else if (stepStr === "phone" || stepStr === "email") {
+      currentIdx = 2;
+    } else if (stepStr === "date" || stepStr === "time") {
+      currentIdx = 1;
+    } else {
+      currentIdx = 0;
+    }
+
+    if (stepStr === "name" || stepStr === "service") {
+      if (chatMessages) {
+        chatMessages.querySelectorAll(".inline-time-card").forEach((c) => c.remove());
+      }
+      if (slotPicker && slotPicker.style.display !== "none") {
+        slotPicker.style.display = "none";
+        if (qaSlots) qaSlots.setAttribute("aria-expanded", "false");
+      }
+    }
 
     if (summaryStepper) {
       summaryStepper.querySelectorAll(".stepper-item").forEach((item, idx) => {
         const circle = item.querySelector(".stepper-circle");
         item.classList.remove("done", "active");
-        if (stepDone[idx]) {
+        if (allDone || idx < currentIdx) {
           item.classList.add("done");
           if (circle) circle.textContent = "✓";
         } else {
@@ -766,6 +784,7 @@ document.addEventListener("DOMContentLoaded", () => {
   async function sendMessage(text, displayText, extraPayload) {
     if (!text || isSendingChat) return;
     isSendingChat = true;
+    const reqId = ++latestChatReqId;
 
     hideHero();
     appendMessage("user", displayText || text);
@@ -784,12 +803,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
       showTyping(false);
 
+      if (reqId !== latestChatReqId) return;
+
       if (!response.ok) {
         appendMessage("assistant", handleErrorStatus(response.status, response.headers));
         return;
       }
 
       const data = await response.json();
+      if (reqId !== latestChatReqId) return;
 
       if (data.session_id) {
         sessionId = data.session_id;
@@ -1328,6 +1350,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   async function sendVoiceAudio(blob, filename) {
+    const reqId = ++latestChatReqId;
     hideHero();
     setInputsLocked(true);
     showTyping(true);
@@ -1343,6 +1366,7 @@ document.addEventListener("DOMContentLoaded", () => {
       });
 
       showTyping(false);
+      if (reqId !== latestChatReqId) return;
 
       if (!response.ok) {
         appendMessage("assistant", handleErrorStatus(response.status, response.headers));
@@ -1350,6 +1374,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const data = await response.json();
+      if (reqId !== latestChatReqId) return;
 
       if (data.session_id) {
         sessionId = data.session_id;
