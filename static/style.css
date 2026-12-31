@@ -596,9 +596,14 @@ button:focus-visible, input:focus-visible {
   height: 78px;
   border-radius: 22px;
   background: var(--brand-deco);
+  display: flex;
   align-items: center;
   justify-content: center;
   box-shadow: 0 8px 20px rgba(233, 30, 99, 0.22);
+}
+
+.hero-avatar svg {
+  display: block;
 }
 
 /* ===== 4 QUICK ACTION PILLS ===== */
