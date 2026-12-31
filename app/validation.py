@@ -100,33 +100,177 @@ def validate_booking_date(
     return DateValidationResult(status="ok", max_date=max_iso)
 
 
-EMAIL_TYPO_DOMAINS: Dict[str, str] = {
-    "gnail.com": "gmail.com",
-    "gmial.com": "gmail.com",
-    "gamil.com": "gmail.com",
-    "gmal.com": "gmail.com",
-    "gmai.com": "gmail.com",
-    "gmail.co": "gmail.com",
+TIER_A_EMAIL_TYPO_DOMAINS: Dict[str, str] = {
+    # Gmail
+    "gmail.om": "gmail.com",
     "gmail.con": "gmail.com",
+    "gmail.co": "gmail.com",
+    "gmail.cm": "gmail.com",
+    "gmail.comm": "gmail.com",
+    "gmail.cim": "gmail.com",
+    "gmail.vom": "gmail.com",
+    "gmail.xom": "gmail.com",
+    "gamil.com": "gmail.com",
+    "gmial.com": "gmail.com",
+    "gmai.com": "gmail.com",
+    "gmaill.com": "gmail.com",
+    "gnail.com": "gmail.com",
+    "gmal.com": "gmail.com",
+    "gmail.coml": "gmail.com",
+    # Yahoo
+    "yahoo.om": "yahoo.com",
+    "yahoo.con": "yahoo.com",
+    "yahoo.co": "yahoo.com",
     "yaho.com": "yahoo.com",
     "yahooo.com": "yahoo.com",
-    "outlok.com": "outlook.com",
-    "outllook.com": "outlook.com",
+    "yahho.com": "yahoo.com",
+    # Hotmail
+    "hotmail.om": "hotmail.com",
+    "hotmail.con": "hotmail.com",
     "hotmial.com": "hotmail.com",
     "hotmal.com": "hotmail.com",
+    "homail.com": "hotmail.com",
+    # Outlook
+    "outlook.om": "outlook.com",
+    "outlook.con": "outlook.com",
+    "outlok.com": "outlook.com",
+    "outllook.com": "outlook.com",
+    "outook.com": "outlook.com",
+    # iCloud
+    "icloud.om": "icloud.com",
+    "icloud.con": "icloud.com",
+    "iclould.com": "icloud.com",
 }
+
+EMAIL_TYPO_DOMAINS = TIER_A_EMAIL_TYPO_DOMAINS
+
+TIER_B_PROVIDER_DOMAINS: Tuple[str, ...] = (
+    "gmail.com",
+    "yahoo.com",
+    "hotmail.com",
+    "outlook.com",
+    "icloud.com",
+)
+
+_EMAIL_LOCAL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$")
+_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9-]+$")
+
+
+@dataclass(frozen=True)
+class EmailValidationResult:
+    ok: bool
+    email_normalized: Optional[str]
+    reason: Optional[str]
+    suggestion: Optional[str] = None
+    suggested_domain: Optional[str] = None
+
+
+def _domain_edit_distance(a: str, b: str) -> int:
+    """Compute Damerau-Levenshtein distance between two domain strings."""
+    la, lb = len(a), len(b)
+    if a == b:
+        return 0
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            d[i][j] = min(
+                d[i - 1][j] + 1,
+                d[i][j - 1] + 1,
+                d[i - 1][j - 1] + cost,
+            )
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[la][lb]
+
+
+def validate_email(raw: str) -> EmailValidationResult:
+    """
+    Validate and normalize an email address without network/DNS lookups.
+    - Strips surrounding whitespace and punctuation/angle brackets; lowercases domain only.
+    - Enforces structural rules (single '@', local 1-64, total <= 254, no spaces/'..'/edge dots,
+      valid domain labels 1-63, TLD letters-only >= 2).
+    - Tier A: rejects exact known provider typos with suggestion.
+    - Tier B: flags edit-distance <= 1 near-misses to major providers as ask-once suggestions.
+    """
+    if not raw or not isinstance(raw, str):
+        return EmailValidationResult(ok=False, email_normalized=None, reason="empty")
+
+    clean = raw.strip().strip("<>\"'()[]{}").rstrip(".,;:!?")
+    if not clean:
+        return EmailValidationResult(ok=False, email_normalized=None, reason="empty")
+
+    if any(ch.isspace() for ch in clean) or len(clean) > 254 or clean.count("@") != 1:
+        return EmailValidationResult(ok=False, email_normalized=None, reason="invalid_format")
+
+    local, domain = clean.split("@", 1)
+    if not (1 <= len(local) <= 64):
+        return EmailValidationResult(ok=False, email_normalized=None, reason="invalid_format")
+    if local.startswith(".") or local.endswith(".") or ".." in local:
+        return EmailValidationResult(ok=False, email_normalized=None, reason="invalid_format")
+    if not _EMAIL_LOCAL_RE.match(local):
+        return EmailValidationResult(ok=False, email_normalized=None, reason="invalid_format")
+
+    domain_low = domain.lower()
+    if (
+        not domain_low
+        or len(domain_low) > 253
+        or domain_low.startswith(".")
+        or domain_low.endswith(".")
+        or ".." in domain_low
+    ):
+        return EmailValidationResult(ok=False, email_normalized=None, reason="invalid_format")
+
+    labels = domain_low.split(".")
+    if len(labels) < 2:
+        return EmailValidationResult(ok=False, email_normalized=None, reason="invalid_format")
+    for lbl in labels:
+        if not (1 <= len(lbl) <= 63) or lbl.startswith("-") or lbl.endswith("-") or not _DOMAIN_LABEL_RE.match(lbl):
+            return EmailValidationResult(ok=False, email_normalized=None, reason="invalid_format")
+
+    tld = labels[-1]
+    if len(tld) < 2 or not (tld.isascii() and tld.isalpha()):
+        return EmailValidationResult(ok=False, email_normalized=None, reason="invalid_format")
+
+    normalized = f"{local}@{domain_low}"
+
+    # Tier A: exact full-domain provider typo -> reject with suggestion
+    tier_a_domain = TIER_A_EMAIL_TYPO_DOMAINS.get(domain_low)
+    if tier_a_domain:
+        return EmailValidationResult(
+            ok=False,
+            email_normalized=normalized,
+            reason="typo_tier_a",
+            suggestion=f"{local}@{tier_a_domain}",
+            suggested_domain=tier_a_domain,
+        )
+
+    # Tier B: near-miss (edit distance <= 1) to major provider domain -> ask-once
+    if domain_low not in TIER_B_PROVIDER_DOMAINS:
+        for provider in TIER_B_PROVIDER_DOMAINS:
+            if abs(len(domain_low) - len(provider)) <= 1 and _domain_edit_distance(domain_low, provider) <= 1:
+                return EmailValidationResult(
+                    ok=True,
+                    email_normalized=normalized,
+                    reason="typo_tier_b",
+                    suggestion=f"{local}@{provider}",
+                    suggested_domain=provider,
+                )
+
+    return EmailValidationResult(ok=True, email_normalized=normalized, reason=None)
 
 
 def suggest_email_typo(email: str) -> Optional[str]:
-    """Return suggested corrected email if domain is a common typo, else None."""
-    clean = (email or "").strip().lower()
-    if "@" not in clean:
-        return None
-    local, domain = clean.rsplit("@", 1)
-    corrected = EMAIL_TYPO_DOMAINS.get(domain)
-    if not corrected:
-        return None
-    return f"{local}@{corrected}"
+    """Return suggested corrected email if domain is a Tier A/B typo, else None."""
+    return validate_email(email).suggestion
 
 _E164_RE = re.compile(r"^\+[1-9]\d{7,14}$")
 

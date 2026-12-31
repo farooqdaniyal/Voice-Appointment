@@ -27,7 +27,6 @@ from app.tools import (
     format_slot_range,
     format_time_12h,
     get_now_pkt,
-    is_valid_email,
     mask_email,
     mask_phone,
     parse_and_validate_date,
@@ -37,9 +36,10 @@ from app.validation import (
     _TIME_24H_RE as _VAL_TIME_24H_RE,
     _TIME_AMPM_RE as _VAL_TIME_AMPM_RE,
     _TIME_BAJE_RE as _VAL_TIME_BAJE_RE,
+    EmailValidationResult,
     normalize_phone as strict_normalize_phone,
     parse_time,
-    suggest_email_typo,
+    validate_email,
 )
 
 logger = logging.getLogger(__name__)
@@ -111,7 +111,6 @@ _TIME_24H_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b")
 _TIME_BAJE_RE = re.compile(r"\b(\d{1,2})\s*baje\b", re.IGNORECASE)
 _BARE_HOUR_RE = re.compile(r"^\s*(\d{1,2})\s*$")
 
-_EMAIL_RE = re.compile(r"[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+")
 _PHONE_SCAN_RE = re.compile(r"\+?\d[\d\s\-\(\)\.]{5,}\d")
 
 _ESCAPE_RE = re.compile(
@@ -331,12 +330,14 @@ _NAME_PREFIX_RE = re.compile(
 _NAME_ALPHA_RE = re.compile(r"^[A-Za-z][A-Za-z\s'.-]{0,98}[A-Za-z.]?$")
 _NON_NAME_WORDS = {
     "yes", "y", "yeah", "yep", "yup", "no", "n", "nope", "nahi", "nah",
-    "ok", "okay", "sure", "haan", "han", "ji", "book", "booking", "appointment",
-    "consultation", "slot", "schedule", "reschedule", "cancel", "hello", "hi", "hey",
+    "ok", "okay", "sure", "haan", "han", "ji", "book", "bookin", "booking",
+    "appointment", "appoinemnt", "appoinment", "apointment", "appointmnt",
+    "consultation", "slot", "slots", "schedule", "reschedule", "reshedule",
+    "reschedual", "cancel", "cancle", "cancell", "hello", "hi", "hey",
     "today", "tomorrow", "kal", "parso", "parson",
 }
 _BOOKING_WORD_IN_NAME_RE = re.compile(
-    r"\b(?:book|booking|appointment|slot|slots|consultation|schedule)\b",
+    r"\b(?:book|bookin|booking|appointment|appoinemnt|appoinment|apointment|appointmnt|slot|slots|consultation|schedule|reschedule|reshedule|reschedual|cancel|cancle|cancell)\b",
     re.IGNORECASE,
 )
 
@@ -379,6 +380,7 @@ class BookingState:
     invalid_email_attempts: int = 0
     pending_email_typed: Optional[str] = None
     pending_email_suggested: Optional[str] = None
+    pending_email_tier: Optional[str] = None
     last_active: float = field(default_factory=_time.time)
 
     def missing_fields(self) -> List[str]:
@@ -430,7 +432,7 @@ def extract_name(text: str) -> Tuple[Optional[str], Optional[str]]:
         return None, "Please provide a valid name without numbers or email addresses. What is your name?"
     if extract_service(cleaned) is not None:
         return None, "That looks like a service name rather than your name. What is your full name?"
-    if _BOOKING_WORD_IN_NAME_RE.search(cleaned):
+    if _BOOKING_WORD_IN_NAME_RE.search(cleaned) or _match_intent_with_typos(cleaned) is not None:
         return None, "Please share your full name (for example, Abdullah Khan). What is your name?"
     if extract_date(cleaned)[2] or extract_time(cleaned)[2]:
         return None, "That looks like a date or time rather than your name. What is your full name?"
@@ -595,26 +597,76 @@ def _normalize_spoken_email(text: str) -> str:
     return normalized
 
 
-def extract_email(text: str, allow_spoken: bool = False) -> Tuple[Optional[str], Optional[str], bool]:
+def extract_email_result(
+    text: str, allow_spoken: bool = False
+) -> Tuple[Optional[EmailValidationResult], Optional[str], bool]:
     """
-    Extract and validate an email address.
-    Returns (email_lower, error_message, attempted_email_parse).
+    Extract an email candidate from text and validate via shared validate_email().
+    Returns (EmailValidationResult | None, raw_token_used | None, attempted_email_parse).
     """
     raw = (text or "").strip()
     if not raw:
         return None, None, False
 
-    candidate_source = _normalize_spoken_email(raw) if (allow_spoken or (" at " in raw.lower() and " dot " in raw.lower())) else raw
-    m = _EMAIL_RE.search(candidate_source)
-    if m:
-        candidate = m.group(0).strip().lower()
-        if len(candidate) <= 254 and is_valid_email(candidate):
-            return candidate, None, True
-        return None, "Invalid email address format. Please provide a valid email address (for example, name@example.com).", True
+    candidate_source = (
+        _normalize_spoken_email(raw)
+        if (allow_spoken or (" at " in raw.lower() and " dot " in raw.lower()))
+        else raw
+    )
+    if "@" not in candidate_source:
+        return None, None, False
 
-    if "@" in raw:
-        return None, "Invalid email address format. Please provide a valid email address (for example, name@example.com).", True
-    return None, None, False
+    # Strip leading email boilerplate ("my email is ...", "email: ...") before validating
+    stripped = re.sub(
+        r"^(?:my\s+)?(?:e-?mail(?:\s+address)?\s*(?:is|:)?|it\s+is|use)\s+",
+        "",
+        candidate_source,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    tokens = stripped.split()
+    if len(tokens) == 1:
+        candidate = tokens[0]
+        return validate_email(candidate), candidate, True
+
+    at_tokens = [t for t in tokens if "@" in t]
+    if len(at_tokens) == 1:
+        # Reject space-inside-email like "a b@x.com" where a short non-stopword precedes "@token"
+        if (
+            len(tokens) == 2
+            and tokens[1] == at_tokens[0]
+            and len(tokens[0]) <= 3
+            and re.fullmatch(r"[A-Za-z0-9._-]+", tokens[0])
+            and tokens[0].lower() not in {"is", "at", "use", "to", "for", "and", "or", "my", "it"}
+        ):
+            return validate_email(stripped), stripped, True
+        candidate = at_tokens[0]
+        return validate_email(candidate), candidate, True
+
+    return validate_email(stripped), stripped, True
+
+
+def extract_email(text: str, allow_spoken: bool = False) -> Tuple[Optional[str], Optional[str], bool]:
+    """
+    Extract and validate an email address via shared validate_email().
+    Returns (email_normalized, error_message, attempted_email_parse).
+    """
+    res, _, attempted = extract_email_result(text, allow_spoken=allow_spoken)
+    if not attempted or res is None:
+        return None, None, False
+    if res.ok and res.email_normalized:
+        return res.email_normalized, None, True
+    if res.reason == "typo_tier_a" and res.suggested_domain:
+        return (
+            None,
+            f"Invalid email address - did you mean @{res.suggested_domain}? Please provide a valid email address.",
+            True,
+        )
+    return (
+        None,
+        "Invalid email address format. Please provide a valid email address (for example, name@example.com).",
+        True,
+    )
 
 
 def build_booking_summary(state: BookingState, mask_contacts: bool = False) -> str:
@@ -769,6 +821,7 @@ class BookingFlowManager:
         state.invalid_email_attempts = 0
         state.pending_email_typed = None
         state.pending_email_suggested = None
+        state.pending_email_tier = None
 
     def reset_state(self, session_id: str) -> None:
         """Clear booking state for session_id."""
@@ -903,32 +956,61 @@ class BookingFlowManager:
             if allow_bare:
                 remainder = _VAL_BARE_HOUR_RE.sub(" ", remainder)
 
-        email_val, email_err, _ = extract_email(text, allow_spoken=(state.expected_field == "email"))
-        if email_err:
-            state.expected_field = "email"
-            state.invalid_email_attempts += 1
-            if state.invalid_email_attempts >= 5:
-                return (
-                    "You've entered an invalid email address several times. "
-                    "You can say 'start over' to restart or ask to talk to a human."
-                ), info, remainder
-            return email_err, info, remainder
-        if email_val is not None:
-            info["extracted_any"] = True
-            if state.email is None or is_change:
-                suggested = suggest_email_typo(email_val)
-                if suggested is not None:
-                    state.pending_email_typed = email_val
-                    state.pending_email_suggested = suggested
-                    state.expected_field = "email"
+        email_res, email_tok, email_attempted = extract_email_result(
+            text, allow_spoken=(state.expected_field == "email")
+        )
+        if email_attempted and email_res is not None:
+            if not email_res.ok:
+                state.expected_field = "email"
+                state.invalid_email_attempts += 1
+                if email_res.reason == "typo_tier_a" and email_res.suggestion and email_res.suggested_domain:
+                    if state.invalid_email_attempts >= 5:
+                        state.pending_email_typed = None
+                        state.pending_email_suggested = None
+                        state.pending_email_tier = None
+                        return (
+                            "You've entered an invalid email address several times. "
+                            "You can say 'start over' to restart or ask to talk to a human."
+                        ), info, remainder
+                    state.pending_email_typed = email_res.email_normalized
+                    state.pending_email_suggested = email_res.suggestion
+                    state.pending_email_tier = "tier_a"
                     return (
-                        f"Did you mean {suggested}? Reply yes to use it, or confirm the one you typed.",
-                        info,
-                        remainder,
-                    )
-                state.email = email_val
-                state.invalid_email_attempts = 0
-            remainder = _EMAIL_RE.sub(" ", remainder)
+                        f"Invalid email address - did you mean @{email_res.suggested_domain}? "
+                        "Please provide a valid email address."
+                    ), info, remainder
+                state.pending_email_typed = None
+                state.pending_email_suggested = None
+                state.pending_email_tier = None
+                if state.invalid_email_attempts >= 5:
+                    return (
+                        "You've entered an invalid email address several times. "
+                        "You can say 'start over' to restart or ask to talk to a human."
+                    ), info, remainder
+                return (
+                    "Invalid email address format. Please provide a valid email address (for example, name@example.com)."
+                ), info, remainder
+
+            if email_res.email_normalized is not None:
+                info["extracted_any"] = True
+                if state.email is None or is_change:
+                    if email_res.reason == "typo_tier_b" and email_res.suggestion:
+                        state.pending_email_typed = email_res.email_normalized
+                        state.pending_email_suggested = email_res.suggestion
+                        state.pending_email_tier = "tier_b"
+                        state.expected_field = "email"
+                        return (
+                            f"Did you mean {email_res.suggestion}? Reply yes to use it, or confirm the one you typed.",
+                            info,
+                            remainder,
+                        )
+                    state.email = email_res.email_normalized
+                    state.invalid_email_attempts = 0
+                    state.pending_email_typed = None
+                    state.pending_email_suggested = None
+                    state.pending_email_tier = None
+                if email_tok:
+                    remainder = remainder.replace(email_tok, " ")
 
         # Only scan for phone if not strictly answering date unless phone-like digits exist
         if not (date_attempted and not _PHONE_SCAN_RE.search(_ISO_DATE_RE.sub(" ", text))):
@@ -1001,6 +1083,10 @@ class BookingFlowManager:
 
         next_field = state.next_missing_field()
         if next_field is not None:
+            if next_field != "email":
+                state.pending_email_typed = None
+                state.pending_email_suggested = None
+                state.pending_email_tier = None
             state.expected_field = next_field
             state.pending_confirmation = False
             state.pending_summary = None
@@ -1423,6 +1509,22 @@ class BookingFlowManager:
                 return self._handle_confirmation_edit(clean_text, state)
 
             # 3c. Pushback / already-provided guard mid-flow
+            if re.search(r"\b(?:have|got|know)\s+my\s+name\b|\bmy\s+name\s*\?", clean_text, re.IGNORECASE):
+                if state.name:
+                    next_f = state.expected_field or state.next_missing_field() or "service"
+                    state.expected_field = next_f
+                    return BookingFlowResult(
+                        handled=True,
+                        reply=f"Yes, I have your name as {state.name}. {prompt_for_field(next_f)}",
+                        pending_confirmation=False,
+                    )
+                state.expected_field = "name"
+                return BookingFlowResult(
+                    handled=True,
+                    reply="I don't have your name yet. What is your full name?",
+                    pending_confirmation=False,
+                )
+
             if _PUSHBACK_RE.search(clean_text):
                 pb = self._handle_pushback(clean_text, state)
                 if pb is not None:
@@ -1432,16 +1534,21 @@ class BookingFlowManager:
             if state.pending_email_typed and state.pending_email_suggested:
                 typed_email = state.pending_email_typed
                 suggested_email = state.pending_email_suggested
+                pending_tier = state.pending_email_tier or "tier_b"
                 state.pending_email_typed = None
                 state.pending_email_suggested = None
+                state.pending_email_tier = None
 
-                if _CONFIRM_YES_RE.match(_strip_fillers(clean_text)) or clean_text.strip().lower() == suggested_email:
+                if _CONFIRM_YES_RE.match(_strip_fillers(clean_text)) or clean_text.strip().lower() == suggested_email.lower():
                     state.email = suggested_email
+                    state.invalid_email_attempts = 0
                     return self.next_step(state)
-                if clean_text.strip().lower() == typed_email or (
-                    _CONFIRM_TYPED_EMAIL_RE.search(clean_text) and "@" not in clean_text
+                if pending_tier == "tier_b" and (
+                    clean_text.strip().lower() == typed_email.lower()
+                    or (_CONFIRM_TYPED_EMAIL_RE.search(clean_text) and "@" not in clean_text)
                 ):
                     state.email = typed_email
+                    state.invalid_email_attempts = 0
                     return self.next_step(state)
                 # Otherwise fall through so a newly typed email is extracted and validated normally
 

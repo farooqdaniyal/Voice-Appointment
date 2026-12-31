@@ -48,6 +48,7 @@ from app.validation import (
     normalize_phone as strict_normalize_phone,
     today_pkt,
     validate_booking_date,
+    validate_email,
 )
 
 # ==============================================================================
@@ -164,8 +165,6 @@ def _verify_booking_contact(contact_input: str, stored_phone: str, stored_email:
 # Generic security error message to prevent enumeration attacks
 GENERIC_MISMATCH_MSG = "The details provided do not match our records"
 
-EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
-
 
 # ==============================================================================
 # Time & Validation Helpers
@@ -252,20 +251,8 @@ def mask_email(email: str) -> str:
 
 
 def is_valid_email(email: str) -> bool:
-    """Verify email contains '@' and a valid domain."""
-    if not email or not isinstance(email, str):
-        return False
-    clean = email.strip()
-    if not EMAIL_REGEX.match(clean):
-        return False
-    _, domain = clean.rsplit("@", 1)
-    if ".." in domain or domain.startswith(".") or domain.endswith("."):
-        return False
-    labels = domain.split(".")
-    if len(labels) < 2 or any(not lbl or lbl.startswith("-") or lbl.endswith("-") for lbl in labels):
-        return False
-    tld = labels[-1]
-    return len(tld) >= 2 and tld.isalpha()
+    """Verify email passes shared structural and Tier A typo validation."""
+    return validate_email(email).ok
 
 
 def is_valid_phone(phone: str) -> bool:
@@ -460,12 +447,23 @@ def book_appointment(
             "message": "Email address is required before booking. Please ask the user for their email address first.",
             "data": None,
         }
-    if len(raw_email) > 254 or not is_valid_email(raw_email):
+    email_res = validate_email(raw_email)
+    if not email_res.ok or not email_res.email_normalized:
+        if email_res.reason == "typo_tier_a" and email_res.suggested_domain:
+            return {
+                "success": False,
+                "message": (
+                    f"Invalid email address - did you mean @{email_res.suggested_domain}? "
+                    "Please provide a valid email address."
+                ),
+                "data": None,
+            }
         return {
             "success": False,
             "message": "Invalid email address format (must contain '@' and a valid domain, max 254 characters). Please ask the user for a valid email address first.",
             "data": None,
         }
+    normalized_email = email_res.email_normalized
 
     date_val = parse_and_validate_date(date)
     if isinstance(date_val, str):
@@ -531,7 +529,7 @@ def book_appointment(
                     ref_code,
                     clean_name,
                     normalized_phone,
-                    customer_email.strip().lower(),
+                    normalized_email,
                     clean_service,
                     clean_date,
                     clean_slot,

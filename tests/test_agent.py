@@ -2231,9 +2231,9 @@ def test_deterministic_booking_validation_errors_and_slot_taken_recovery(temp_db
     r_ok_phone = agent.handle_message(sid, "0300-1234567")
     assert "email" in r_ok_phone["reply"].lower()
 
-    # Typo domain email asks once with suggestion
+    # Tier A typo domain email rejects with suggestion
     r_typo = agent.handle_message(sid, "sara@gmial.com")
-    assert "did you mean sara@gmail.com?" in r_typo["reply"].lower()
+    assert "did you mean @gmail.com" in r_typo["reply"].lower()
 
     r_ok_email = agent.handle_message(sid, "sara@example.com")
     assert "Please confirm (yes/no)." in r_ok_email["reply"]
@@ -3224,7 +3224,7 @@ def test_confirmation_inline_email_edit_skips_phone_and_requires_fresh_yes(temp_
 
     # (d) Typo email asks once; invalid email rejected with re-ask, other fields kept
     r_typo_em = agent.handle_message(sid, "test@gmial.com")
-    assert "did you mean test@gmail.com" in r_typo_em["reply"].lower()
+    assert "did you mean @gmail.com" in r_typo_em["reply"].lower()
     r_bad_em = agent.handle_message(sid, "bad-email@")
     assert "invalid email" in r_bad_em["reply"].lower()
     assert agent.booking_flow.get_state_snapshot(sid).phone == "+923000000000"
@@ -3495,14 +3495,14 @@ def test_email_typo_confirmation_accepts_suggestion_typed_and_new_email_without_
     agent.handle_message(sid1, "03001234567")
 
     r_typo = agent.handle_message(sid1, "ali@gnail.com")
-    assert "did you mean ali@gmail.com?" in r_typo["reply"].lower()
+    assert "did you mean @gmail.com" in r_typo["reply"].lower()
     assert agent.booking_flow.get_state_snapshot(sid1).email is None
 
     r_yes = agent.handle_message(sid1, "yes")
     assert "ali@gmail.com" in r_yes["reply"]
     assert "please confirm (yes/no)." in r_yes["reply"].lower()
 
-    # 2. Confirm typed email as correct (not silently modified)
+    # 2. Tier B near-miss (not in Tier A dict) asks once and can be confirmed as typed
     sid2 = "sess-typo-keep"
     agent.handle_message(sid2, "I want to book an appointment")
     agent.handle_message(sid2, "Sara Khan")
@@ -3511,10 +3511,10 @@ def test_email_typo_confirmation_accepts_suggestion_typed_and_new_email_without_
     agent.handle_message(sid2, "14:00")
     agent.handle_message(sid2, "03001234567")
 
-    r_typo2 = agent.handle_message(sid2, "sara@yaho.com")
+    r_typo2 = agent.handle_message(sid2, "sara@yahou.com")
     assert "did you mean sara@yahoo.com?" in r_typo2["reply"].lower()
     r_keep = agent.handle_message(sid2, "keep what I typed")
-    assert "sara@yaho.com" in r_keep["reply"]
+    assert "sara@yahou.com" in r_keep["reply"]
     assert "please confirm (yes/no)." in r_keep["reply"].lower()
 
     # 3. Normal gmail.com is NOT flagged
@@ -3976,7 +3976,8 @@ def test_ref_normalization_and_intent_typos(temp_db):
     assert "reference" in agent.handle_message("sess-typo-2", "cancle")["reply"].lower()
     r_book_typo = agent.handle_message("sess-typo-3", "appoinment")
     assert agent.booking_flow.is_active("sess-typo-3") is True
-    assert "service" in r_book_typo["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot("sess-typo-3").name is None
+    assert "name" in r_book_typo["reply"].lower()
     r_candle = agent.handle_message("sess-typo-neg", "candle")
     assert len(client.recorded_calls) == 1
     assert r_candle["reply"] == "How can I help you?"
@@ -4072,7 +4073,7 @@ def test_email_typo_gmai_prompts_confirmation_before_summary(temp_db):
     agent.handle_message(sid, "03000000000")
 
     r_typo = agent.handle_message(sid, "testuser@gmai.com")
-    assert "did you mean testuser@gmail.com?" in r_typo["reply"].lower()
+    assert "did you mean @gmail.com" in r_typo["reply"].lower()
     snap = agent.booking_flow.get_state_snapshot(sid)
     assert snap.expected_field == "email"
     assert snap.pending_confirmation is False
@@ -4082,3 +4083,184 @@ def test_email_typo_gmai_prompts_confirmation_before_summary(temp_db):
     assert snap_after.email == "testuser@gmail.com"
     assert snap_after.pending_confirmation is True
     assert "testuser@gmail.com" in r_confirm_typo["reply"].lower()
+
+
+def test_intent_typo_appoinemnt_not_saved_as_name_and_farooq_updates_name(temp_db):
+    """'book my appoinemnt' must not set name='appoinemnt'; asking about name then replying 'farooq' sets name='farooq'."""
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-appoinemnt-name"
+
+    r1 = agent.handle_message(sid, "book my appoinemnt")
+    snap1 = agent.booking_flow.get_state_snapshot(sid)
+    assert snap1.active is True
+    assert snap1.name is None
+    assert snap1.expected_field == "name"
+    assert "name" in r1["reply"].lower()
+
+    r2 = agent.handle_message(sid, "RAG Systems")
+    snap2 = agent.booking_flow.get_state_snapshot(sid)
+    assert snap2.service == "RAG Systems"
+    assert snap2.expected_field == "name"
+    assert "name" in r2["reply"].lower()
+
+    # Mid-booking question about name followed by single-word name "farooq"
+    r_ask = agent.handle_message(sid, "yo have my name ?")
+    assert "name" in r_ask["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "name"
+
+    r_name = agent.handle_message(sid, "farooq")
+    snap3 = agent.booking_flow.get_state_snapshot(sid)
+    assert snap3.name == "farooq"
+    assert snap3.expected_field == "date"
+    assert "date" in r_name["reply"].lower()
+
+
+@pytest.mark.parametrize(
+    "raw_email,expected_domain",
+    [
+        ("farooqdaniyal513@gmail.om", "gmail.com"),
+        ("x@gmail.con", "gmail.com"),
+        ("x@gmail.co", "gmail.com"),
+        ("x@gmail.cm", "gmail.com"),
+        ("x@gamil.com", "gmail.com"),
+        ("x@gmial.com", "gmail.com"),
+        ("x@gmai.com", "gmail.com"),
+        ("x@yahoo.om", "yahoo.com"),
+        ("x@yahoo.con", "yahoo.com"),
+        ("x@hotmail.om", "hotmail.com"),
+        ("x@outlook.om", "outlook.com"),
+        ("X@GMAIL.OM", "gmail.com"),
+    ],
+)
+def test_validate_email_tier_a_rejections(raw_email, expected_domain):
+    """Tier A known provider typos (including uppercase) are rejected with the matching suggestion."""
+    from app.validation import validate_email
+
+    res = validate_email(raw_email)
+    assert res.ok is False
+    assert res.reason == "typo_tier_a"
+    assert res.suggested_domain == expected_domain
+    assert res.suggestion is not None and res.suggestion.endswith(f"@{expected_domain}")
+
+
+def test_validate_email_accepted_and_structural_rejects():
+    """Valid emails (including .co/.om and plus-addressing) pass with domain lowercased; malformed ones fail."""
+    from app.validation import validate_email
+
+    for ok_raw, expected_norm in [
+        ("user@gmail.com", "user@gmail.com"),
+        ("first.last+tag@gmail.com", "first.last+tag@gmail.com"),
+        ("a@company.co", "a@company.co"),
+        ("a@example.om", "a@example.om"),
+        ("a@mail.company.co.uk", "a@mail.company.co.uk"),
+        ("A@Gmail.COM", "A@gmail.com"),
+        ("a@x.com,", "a@x.com"),
+    ]:
+        res = validate_email(ok_raw)
+        assert res.ok is True, f"Expected {ok_raw} to be valid, got {res}"
+        assert res.email_normalized == expected_norm
+
+    for bad_raw in [
+        "a@@b.com",
+        "a b@x.com",
+        "a..b@x.com",
+        ".a@x.com",
+        "a@x",
+        "a@x.c",
+        "a@-x.com",
+        ("a" * 65) + "@x.com",
+        "",
+    ]:
+        res = validate_email(bad_raw)
+        assert res.ok is False, f"Expected {bad_raw!r} to be rejected"
+
+
+def test_email_tier_a_pending_suggestion_yes_new_email_and_no_leak(temp_db, caplog):
+    """Tier A reject -> 'yes' accepts suggestion; 'yes' with no pending suggestion is not an email; new email replaces suggestion; logs mask raw email."""
+    import logging
+    from app.tools import book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-tier-a-flow"
+
+    agent.handle_message(sid, "Book Appointment")
+    agent.handle_message(sid, "Test User")
+    agent.handle_message(sid, "RAG Systems")
+    agent.handle_message(sid, d1)
+    agent.handle_message(sid, "4:00 PM")
+    agent.handle_message(sid, "03000000000")
+
+    # 'yes' with NO pending suggestion is NOT treated as an email
+    r_yes_empty = agent.handle_message(sid, "yes")
+    assert agent.booking_flow.get_state_snapshot(sid).email is None
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "email"
+    assert "please confirm" not in r_yes_empty["reply"].lower()
+
+    # Tier A typo rejects with suggestion, keeps all fields, and 'yes' accepts suggested address
+    with caplog.at_level(logging.INFO):
+        r_typo = agent.handle_message(sid, "farooqdaniyal513@gmail.om")
+        assert "invalid email address - did you mean @gmail.com?" in r_typo["reply"].lower()
+        snap = agent.booking_flow.get_state_snapshot(sid)
+        assert snap.expected_field == "email"
+        assert snap.name == "Test User"
+        assert snap.phone == "+923000000000"
+
+        r_accept = agent.handle_message(sid, "yes")
+        assert "farooqdaniyal513@gmail.com" in r_accept["reply"]
+        assert "please confirm (yes/no)." in r_accept["reply"].lower()
+        assert agent.booking_flow.get_state_snapshot(sid).email == "farooqdaniyal513@gmail.com"
+        assert "farooqdaniyal513@gmail.om" not in caplog.text
+
+    # New email replaces pending suggestion
+    sid2 = "sess-tier-a-replace"
+    agent.handle_message(sid2, "Book Appointment")
+    agent.handle_message(sid2, "Test User")
+    agent.handle_message(sid2, "RAG Systems")
+    agent.handle_message(sid2, d1)
+    agent.handle_message(sid2, "5:00 PM")
+    agent.handle_message(sid2, "03000000000")
+    agent.handle_message(sid2, "test@gmail.om")
+    r_rep = agent.handle_message(sid2, "test@example.com")
+    assert "test@example.com" in r_rep["reply"]
+    assert "please confirm (yes/no)." in r_rep["reply"].lower()
+
+    # Direct tool-layer call rejects Tier A typo domain
+    tool_res = book_appointment(
+        customer_name="Test User",
+        customer_phone="03000000000",
+        customer_email="farooqdaniyal513@gmail.om",
+        service_type="RAG Systems",
+        date=d1,
+        time_slot="18:00",
+        db_path=temp_db,
+    )
+    assert tool_res["success"] is False
+    assert "did you mean @gmail.com" in tool_res["message"].lower()
+
+
+def test_verify_flow_typo_or_malformed_email_does_not_count_toward_lockout(temp_db):
+    """In modify/cancel verification, typo/malformed email gives hint without incrementing failure counter; wrong valid email increments it."""
+    from app.security import verification_lockout
+    from app.tools import book_appointment, get_now_pkt
+
+    d1 = (get_now_pkt() + timedelta(days=4)).strftime("%Y-%m-%d")
+    b = book_appointment("Test User", "03000000000", "test@example.com", "RAG Systems", d1, "14:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-verify-typo-lockout"
+    agent.handle_message(sid, f"Cancel appointment {ref}")
+
+    r_typo = agent.handle_message(sid, "test@gmail.om")
+    assert "did you mean @gmail.com" in r_typo["reply"].lower()
+    assert len(verification_lockout.session_failures.get(sid, [])) == 0
+
+    r_bad = agent.handle_message(sid, "bad@@example.com")
+    assert "invalid email address" in r_bad["reply"].lower()
+    assert len(verification_lockout.session_failures.get(sid, [])) == 0
+
+    # Wrong but well-formed email increments failure counter and gives generic mismatch
+    r_wrong = agent.handle_message(sid, "other@example.com")
+    assert "do not match" in r_wrong["reply"].lower() or "couldn't verify" in r_wrong["reply"].lower()
+    assert len(verification_lockout.session_failures.get(sid, [])) == 1

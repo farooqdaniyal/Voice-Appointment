@@ -18,7 +18,7 @@ from app.booking_flow import (
     _ESCAPE_RE,
     _format_available_slots_12h,
     extract_date,
-    extract_email,
+    extract_email_result,
     extract_time,
 )
 from app.database import get_appointment_by_ref
@@ -69,18 +69,25 @@ def _extract_ref_code(text: str) -> Optional[str]:
 def _extract_contact_candidate(text: str) -> Tuple[Optional[str], str]:
     """
     Extract a valid email or strictly normalized phone from text.
-    Returns (valid_contact, issue_kind) where issue_kind is '', 'malformed_phone', or 'missing_at_email'.
+    Returns (valid_contact, issue_kind_or_message).
     """
     raw = (text or "").strip()
     if not raw:
         return None, ""
 
-    email_val, email_err, email_attempted = extract_email(raw, allow_spoken=False)
-    if email_val is not None:
-        return email_val, ""
-    if email_attempted and email_err:
-        # Wrong/invalid email format still treated as invalid verification attempt if it has '@'
-        return raw, ""
+    email_res, _, email_attempted = extract_email_result(raw, allow_spoken=False)
+    if email_attempted and email_res is not None:
+        if email_res.ok and email_res.email_normalized:
+            return email_res.email_normalized, ""
+        if email_res.reason == "typo_tier_a" and email_res.suggested_domain:
+            return (
+                None,
+                f"invalid_email_hint:Invalid email address - did you mean @{email_res.suggested_domain}? Please provide a valid email address.",
+            )
+        return (
+            None,
+            "invalid_email_hint:Invalid email address format. Please provide a valid email address (for example, name@example.com).",
+        )
 
     if "@" not in raw and _MISSING_AT_EMAIL_RE.search(raw):
         return None, "missing_at_email"
@@ -378,6 +385,14 @@ class ModifyFlowManager:
                     )
 
                 contact, issue_kind = _extract_contact_candidate(clean_text)
+                if issue_kind.startswith("invalid_email_hint:"):
+                    hint_msg = issue_kind.split(":", 1)[1]
+                    return ModifyFlowResult(
+                        handled=True,
+                        reply=hint_msg,
+                        pending_confirmation=False,
+                        verification_failed_active=state.verification_failed_active,
+                    )
                 if issue_kind == "missing_at_email":
                     return ModifyFlowResult(
                         handled=True,
