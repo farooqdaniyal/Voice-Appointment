@@ -376,6 +376,7 @@ async def chat_endpoint(
         ui_hint=result.get("ui_hint"),
         options=result.get("options"),
         slot_picker=result.get("slot_picker"),
+        date_options=result.get("date_options"),
         booking_state=result.get("booking_state"),
     )
 

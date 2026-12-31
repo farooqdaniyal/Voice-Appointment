@@ -408,9 +408,9 @@ document.addEventListener("DOMContentLoaded", () => {
       summaryConfirmBtn.disabled = locked || !isSummaryReadyToConfirm || isConfirmSubmitting;
     }
     if (chatMessages) {
-      chatMessages.querySelectorAll(".inline-service-card, .inline-time-card").forEach((card) => {
+      chatMessages.querySelectorAll(".inline-service-card, .inline-time-card, .inline-date-card").forEach((card) => {
         if (card.dataset.locked === "1") return;
-        card.querySelectorAll("button.inline-service-chip, button.inline-time-chip").forEach((btn) => {
+        card.querySelectorAll("button.inline-service-chip, button.inline-time-chip, button.inline-date-pill, button.inline-change-date-btn").forEach((btn) => {
           if (btn.classList.contains("unavailable")) {
             btn.disabled = true;
           } else {
@@ -453,9 +453,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function disableOlderChoiceCards() {
     if (!chatMessages) return;
-    chatMessages.querySelectorAll(".inline-service-card, .inline-time-card").forEach((card) => {
+    chatMessages.querySelectorAll(".inline-service-card, .inline-time-card, .inline-date-card").forEach((card) => {
       card.dataset.locked = "1";
-      card.querySelectorAll("button.inline-service-chip, button.inline-time-chip").forEach((btn) => {
+      card.querySelectorAll("button.inline-service-chip, button.inline-time-chip, button.inline-date-pill, button.inline-change-date-btn").forEach((btn) => {
         btn.disabled = true;
       });
     });
@@ -766,6 +766,67 @@ document.addEventListener("DOMContentLoaded", () => {
     return "Tap a slot, or type a time below.";
   }
 
+  function renderDatePillsRow(parentEl, dateOptions, selectedDate, cardEl) {
+    if (!Array.isArray(dateOptions) || dateOptions.length === 0) return;
+    const row = document.createElement("div");
+    row.className = "inline-date-pills";
+    row.setAttribute("role", "group");
+    row.setAttribute("aria-label", "Quick date options");
+
+    dateOptions.slice(0, 5).forEach((opt) => {
+      if (!opt || !opt.date) return;
+      const pill = document.createElement("button");
+      pill.type = "button";
+      pill.className = "inline-date-pill";
+      const labelText = String(opt.label || opt.date);
+      pill.textContent = labelText;
+      pill.setAttribute("aria-label", `Select ${labelText}`);
+      if (selectedDate && opt.date === selectedDate) {
+        pill.classList.add("selected");
+        pill.setAttribute("aria-pressed", "true");
+      } else {
+        pill.setAttribute("aria-pressed", "false");
+      }
+      pill.addEventListener("click", async () => {
+        if (isSendingChat || pill.disabled || (cardEl && cardEl.dataset.locked === "1")) return;
+        pill.classList.add("selected");
+        const ok = await sendMessage(String(opt.date), labelText);
+        if (!ok) {
+          if (cardEl) delete cardEl.dataset.locked;
+          if (!selectedDate || opt.date !== selectedDate) {
+            pill.classList.remove("selected");
+          }
+        }
+      });
+      row.appendChild(pill);
+    });
+
+    parentEl.appendChild(row);
+  }
+
+  function appendDateChoiceCard(contentCol, dateOptions) {
+    if (!contentCol || !Array.isArray(dateOptions) || dateOptions.length === 0) return;
+    const card = document.createElement("div");
+    card.className = "inline-date-card";
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-label", "Choose a date");
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "inline-date-title";
+    titleEl.textContent = "CHOOSE A DATE";
+    card.appendChild(titleEl);
+
+    renderDatePillsRow(card, dateOptions, null, card);
+
+    const helperEl = document.createElement("div");
+    helperEl.className = "inline-date-helper";
+    helperEl.textContent = "Tap an open date, or type any date below.";
+    card.appendChild(helperEl);
+
+    contentCol.appendChild(card);
+    scrollToBottom();
+  }
+
   function appendTimeChoiceCard(contentCol, slotPickerData) {
     if (!contentCol || !slotPickerData || !Array.isArray(slotPickerData.slots) || slotPickerData.slots.length === 0) {
       return;
@@ -783,15 +844,44 @@ document.addEventListener("DOMContentLoaded", () => {
     titleEl.className = "inline-time-title";
     titleEl.textContent = "CHOOSE A TIME SLOT";
 
+    const headerRight = document.createElement("div");
+    headerRight.className = "inline-time-header-right";
+
     const metaEl = document.createElement("div");
     metaEl.className = "inline-time-meta";
-    const datePart = slotPickerData.date ? String(slotPickerData.date) : "";
     const tzPart = slotPickerData.timezone ? String(slotPickerData.timezone) : "PKT";
-    metaEl.textContent = datePart ? `${datePart} · ${tzPart}` : tzPart;
+    if (slotPickerData.header_display) {
+      metaEl.textContent = String(slotPickerData.header_display);
+    } else if (slotPickerData.date_human) {
+      metaEl.textContent = `${String(slotPickerData.date_human)} · ${tzPart}`;
+    } else {
+      const datePart = slotPickerData.date ? String(slotPickerData.date) : "";
+      metaEl.textContent = datePart ? `${datePart} · ${tzPart}` : tzPart;
+    }
+
+    const changeDateBtn = document.createElement("button");
+    changeDateBtn.type = "button";
+    changeDateBtn.className = "inline-change-date-btn";
+    changeDateBtn.textContent = "Change date";
+    changeDateBtn.setAttribute("aria-label", "Change date");
+    changeDateBtn.addEventListener("click", async () => {
+      if (isSendingChat || changeDateBtn.disabled || card.dataset.locked === "1") return;
+      const ok = await sendMessage("change date");
+      if (!ok) {
+        delete card.dataset.locked;
+      }
+    });
+
+    headerRight.appendChild(metaEl);
+    headerRight.appendChild(changeDateBtn);
 
     headerEl.appendChild(titleEl);
-    headerEl.appendChild(metaEl);
+    headerEl.appendChild(headerRight);
     card.appendChild(headerEl);
+
+    if (Array.isArray(slotPickerData.date_options) && slotPickerData.date_options.length > 0) {
+      renderDatePillsRow(card, slotPickerData.date_options, slotPickerData.date || null, card);
+    }
 
     const gridEl = document.createElement("div");
     gridEl.className = "inline-time-grid";
@@ -833,7 +923,11 @@ document.addEventListener("DOMContentLoaded", () => {
         chip.addEventListener("click", async () => {
           if (isSendingChat || chip.disabled || card.dataset.locked === "1") return;
           chip.classList.add("selected");
-          const ok = await sendMessage(String(slot.start || ""), displayStr);
+          const ok = await sendMessage(String(slot.start || ""), displayStr, {
+            action: "select_slot",
+            date: slotPickerData.date || undefined,
+            time_slot: String(slot.start || ""),
+          });
           if (!ok) {
             delete card.dataset.locked;
             chip.classList.remove("selected");
@@ -967,6 +1061,8 @@ document.addEventListener("DOMContentLoaded", () => {
         appendServiceChoiceCard(contentCol, data.options);
       } else if (data.ui_hint === "time_choice" && data.slot_picker && Array.isArray(data.slot_picker.slots)) {
         appendTimeChoiceCard(contentCol, data.slot_picker);
+      } else if (data.ui_hint === "date_choice" && Array.isArray(data.date_options) && data.date_options.length > 0) {
+        appendDateChoiceCard(contentCol, data.date_options);
       }
       if (data.booking) appendBookingCard(data.booking);
       if (data.booking_state) updateBookingSummaryPanel(data.booking_state);
@@ -1540,6 +1636,8 @@ document.addEventListener("DOMContentLoaded", () => {
         appendServiceChoiceCard(contentCol, data.options);
       } else if (data.ui_hint === "time_choice" && data.slot_picker && Array.isArray(data.slot_picker.slots)) {
         appendTimeChoiceCard(contentCol, data.slot_picker);
+      } else if (data.ui_hint === "date_choice" && Array.isArray(data.date_options) && data.date_options.length > 0) {
+        appendDateChoiceCard(contentCol, data.date_options);
       }
 
       if (data.audio_base64) {

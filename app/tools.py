@@ -17,7 +17,7 @@ Features:
 import re
 import secrets
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date as date_type, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -44,6 +44,8 @@ from app.validation import (
     LAST_SLOT_START,
     SERVICES,
     SLOT_MINUTES,
+    format_date_option_label,
+    format_human_date,
     max_booking_date,
     normalize_phone as strict_normalize_phone,
     today_pkt,
@@ -329,9 +331,14 @@ def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None)
     formatted_date = f"{weekday_name}, {clean_date}"
 
     available_set = set(available_slots)
+    human_date = format_human_date(clean_date)
+    open_date_options = get_open_dates_in_window(limit=5, db_path=db_path)
     slot_picker = {
         "date": clean_date,
+        "date_human": human_date,
+        "header_display": f"{human_date} · PKT",
         "timezone": "PKT",
+        "date_options": open_date_options,
         "slots": [
             {
                 "start": s,
@@ -348,6 +355,7 @@ def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None)
         "message": f"Found {len(available_slots)} available slot(s) for {formatted_date}.",
         "data": {
             "date": clean_date,
+            "date_human": human_date,
             "weekday": weekday_name,
             "formatted_date": formatted_date,
             "available_slots": available_slots,
@@ -358,9 +366,68 @@ def check_available_slots(date: str, db_path: Optional[Union[str, Path]] = None)
     }
 
 
-def build_slot_picker(date_str: str) -> Optional[Dict[str, Any]]:
+def get_open_dates_in_window(
+    start_date: Optional[date_type] = None,
+    limit: int = 5,
+    db_path: Optional[Union[str, Path]] = None,
+    mark_next_available: bool = False,
+) -> List[Dict[str, str]]:
+    """
+    Find up to `limit` dates inside the 40-day PKT booking window that have >= 1 available slot,
+    computed with ONE single SQLite range query (zero N+1 queries).
+    """
+    now_pkt = get_now_pkt()
+    today = now_pkt.date()
+    current_time_str = now_pkt.strftime("%H:%M")
+    max_d = today + timedelta(days=BOOKING_WINDOW_DAYS)
+    cur = start_date if (start_date and start_date >= today) else today
+    if cur > max_d:
+        return []
+
+    start_iso = cur.strftime("%Y-%m-%d")
+    end_iso = max_d.strftime("%Y-%m-%d")
+
+    booked_by_date: Dict[str, List[str]] = {}
+    with get_db(db_path=db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT date, time_slot FROM appointments
+            WHERE date >= ? AND date <= ? AND status = 'booked'
+            """,
+            (start_iso, end_iso),
+        ).fetchall()
+        for row in rows:
+            booked_by_date.setdefault(row["date"], []).append(row["time_slot"])
+
+    options: List[Dict[str, str]] = []
+    first_non_adjacent_marked = False
+    while cur <= max_d and len(options) < limit:
+        d_iso = cur.strftime("%Y-%m-%d")
+        day_booked = booked_by_date.get(d_iso, [])
+        is_today = (cur == today)
+        has_open = any(
+            not any(_slots_overlap(slot, existing) for existing in day_booked)
+            and not (is_today and slot <= current_time_str)
+            for slot in DAILY_SLOTS
+        )
+        if has_open:
+            is_adj = (cur == today or cur == today + timedelta(days=1))
+            use_next_avail = bool(mark_next_available and not is_adj and not first_non_adjacent_marked)
+            if use_next_avail:
+                first_non_adjacent_marked = True
+            options.append({
+                "date": d_iso,
+                "label": format_date_option_label(
+                    d_iso, today=today, is_first_non_adjacent=use_next_avail
+                ),
+            })
+        cur += timedelta(days=1)
+    return options
+
+
+def build_slot_picker(date_str: str, db_path: Optional[Union[str, Path]] = None) -> Optional[Dict[str, Any]]:
     """Build the UI slot_picker payload using check_available_slots (no PII)."""
-    res = check_available_slots(date_str)
+    res = check_available_slots(date_str, db_path=db_path)
     if not res.get("success"):
         return None
     return (res.get("data") or {}).get("slot_picker")

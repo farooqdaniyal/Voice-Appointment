@@ -454,3 +454,28 @@ def parse_time(text: str, allow_bare_hour: bool = False) -> TimeParseResult:
             )
 
     return evaluated[0]
+
+
+def format_human_date(iso_date: str) -> str:
+    """Format YYYY-MM-DD as 'Fri, 1 Jan 2027' (cross-platform, no leading zero on day)."""
+    try:
+        dt = datetime.strptime(str(iso_date).strip(), "%Y-%m-%d").date()
+        return f"{dt.strftime('%a')}, {dt.day} {dt.strftime('%b')} {dt.year}"
+    except Exception:
+        return str(iso_date or "")
+
+
+def format_date_option_label(iso_date: str, today: Optional[date] = None, is_first_non_adjacent: bool = False) -> str:
+    """Format a quick-pick date option label ('Today, Thu 31 Dec', 'Tomorrow, Fri 1 Jan', 'Sun 3 Jan')."""
+    try:
+        d = datetime.strptime(str(iso_date).strip(), "%Y-%m-%d").date()
+    except Exception:
+        return str(iso_date or "")
+    ref_today = today or today_pkt()
+    if d == ref_today:
+        return f"Today, {d.strftime('%a')} {d.day} {d.strftime('%b')}"
+    if d == ref_today + timedelta(days=1):
+        return f"Tomorrow, {d.strftime('%a')} {d.day} {d.strftime('%b')}"
+    if is_first_non_adjacent:
+        return f"Next available, {d.strftime('%a')} {d.day} {d.strftime('%b')}"
+    return f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"

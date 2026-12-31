@@ -13,6 +13,7 @@ import time as _time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.booking_flow import (
+    _CHANGE_DATE_CMD_RE,
     _CONFIRM_NO_RE,
     _CONFIRM_YES_RE,
     _ESCAPE_RE,
@@ -20,6 +21,12 @@ from app.booking_flow import (
     extract_date,
     extract_email_result,
     extract_time,
+)
+from app.copy_constants import (
+    CHANGE_DATE_PROMPT,
+    NO_SLOTS_IN_WINDOW_PROMPT,
+    no_slots_left_prompt,
+    pick_time_prompt,
 )
 from app.database import get_appointment_by_ref
 from app.security import verification_lockout
@@ -33,12 +40,13 @@ from app.tools import (
     check_available_slots as tool_check_available_slots,
     format_slot_range,
     format_time_12h,
+    get_open_dates_in_window,
     mask_email,
     mask_phone,
     reschedule_appointment as tool_reschedule_appointment,
     verify_contact,
 )
-from app.validation import normalize_phone as strict_normalize_phone
+from app.validation import format_human_date, normalize_phone as strict_normalize_phone
 
 _REF_CODE_RE = re.compile(r"\bAPT[\s\-]+([A-Z0-9]{4,})\b", re.IGNORECASE)
 _CANCEL_INTENT_RE = re.compile(r"\b(?:cancel|cancle|cancell|cancellation|mansookh)\b", re.IGNORECASE)
@@ -146,6 +154,7 @@ class ModifyFlowResult:
     verification_failed_active: bool = False
     ui_hint: Optional[str] = None
     slot_picker: Optional[Dict[str, Any]] = None
+    date_options: Optional[List[Dict[str, str]]] = None
 
 
 class ModifyFlowManager:
@@ -287,6 +296,8 @@ class ModifyFlowManager:
         session_id: str,
         user_text: str,
         reschedule_reply_builder: Optional[Callable[[Dict[str, Any]], str]] = None,
+        selected_date: Optional[str] = None,
+        selected_time: Optional[str] = None,
     ) -> ModifyFlowResult:
         clean_text = (user_text or "").strip()
         if not clean_text:
@@ -565,11 +576,49 @@ class ModifyFlowManager:
                 )
 
             # 5. Verified reschedule: collect new_date and new_time
+            if selected_date and state.new_date and selected_date.strip() != state.new_date:
+                picker = build_slot_picker(state.new_date)
+                human_d = format_human_date(state.new_date)
+                return ModifyFlowResult(
+                    handled=True,
+                    reply=f"That slot list was for an earlier date. {pick_time_prompt(human_d)}",
+                    pending_confirmation=False,
+                    ui_hint="time_choice" if picker else None,
+                    slot_picker=picker,
+                )
+
+            if _CHANGE_DATE_CMD_RE.match(clean_text):
+                state.new_date = None
+                state.new_time = None
+                opts = get_open_dates_in_window(limit=5, mark_next_available=True)
+                if not opts:
+                    return ModifyFlowResult(
+                        handled=True,
+                        reply=NO_SLOTS_IN_WINDOW_PROMPT,
+                        pending_confirmation=False,
+                    )
+                return ModifyFlowResult(
+                    handled=True,
+                    reply=CHANGE_DATE_PROMPT,
+                    pending_confirmation=False,
+                    ui_hint="date_choice",
+                    date_options=opts,
+                )
+
             had_date_before = bool(state.new_date)
             iso_date, date_err, _ = extract_date(clean_text)
             if date_err:
-                return ModifyFlowResult(handled=True, reply=date_err, pending_confirmation=False)
+                picker = build_slot_picker(state.new_date) if state.new_date else None
+                return ModifyFlowResult(
+                    handled=True,
+                    reply=date_err,
+                    pending_confirmation=False,
+                    ui_hint="time_choice" if picker else None,
+                    slot_picker=picker,
+                )
             if iso_date:
+                if state.new_date != iso_date:
+                    state.new_time = None
                 state.new_date = iso_date
 
             hh_mm, time_err, time_att = extract_time(clean_text, allow_bare_hour=bool(state.new_date and not state.new_time))
@@ -599,6 +648,23 @@ class ModifyFlowManager:
                 )
             if not state.new_time:
                 picker = build_slot_picker(state.new_date)
+                if picker is not None and not any(s.get("available") for s in picker.get("slots", [])):
+                    human_d = format_human_date(state.new_date)
+                    state.new_date = None
+                    opts = get_open_dates_in_window(limit=5, mark_next_available=True)
+                    if not opts:
+                        return ModifyFlowResult(
+                            handled=True,
+                            reply=NO_SLOTS_IN_WINDOW_PROMPT,
+                            pending_confirmation=False,
+                        )
+                    return ModifyFlowResult(
+                        handled=True,
+                        reply=no_slots_left_prompt(human_d),
+                        pending_confirmation=False,
+                        ui_hint="date_choice",
+                        date_options=opts,
+                    )
                 if had_date_before and not iso_date and not time_att:
                     slots_list = _format_available_slots_12h(DAILY_SLOTS)
                     return ModifyFlowResult(
@@ -613,7 +679,7 @@ class ModifyFlowManager:
                     )
                 return ModifyFlowResult(
                     handled=True,
-                    reply="What new time slot would you like?",
+                    reply=pick_time_prompt(format_human_date(state.new_date)),
                     pending_confirmation=False,
                     ui_hint="time_choice" if picker else None,
                     slot_picker=picker,

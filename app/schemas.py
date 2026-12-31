@@ -75,6 +75,7 @@ class ChatResponse(BaseModel):
     ui_hint: Optional[str] = None
     options: Optional[List[str]] = None
     slot_picker: Optional[Dict[str, Any]] = None
+    date_options: Optional[List[Dict[str, str]]] = None
     booking_state: Optional[Dict[str, Any]] = None
 
 

@@ -420,7 +420,7 @@ def test_chat_ui_hint_service_choice_only_at_service_step(test_setup):
     d3 = r3.json()
     assert d3.get("ui_hint") is None
     assert d3.get("options") is None
-    assert "date" in d3["reply"].lower()
+    assert "which day works for you" in d3["reply"].lower()
 
     # Date -> asks for time -> ui_hint == "time_choice"; remaining steps -> ui_hint is None
     r_date = client.post("/chat", json={"session_id": sid, "message": future_date})
@@ -459,7 +459,7 @@ def test_every_shared_service_accepted_by_booking_flow_and_db(test_setup, servic
     r3 = client.post("/chat", json={"session_id": sid, "message": service_name})
     d3 = r3.json()
     assert d3.get("ui_hint") is None
-    assert "date" in d3["reply"].lower()
+    assert "which day works for you" in d3["reply"].lower()
 
     client.post("/chat", json={"session_id": sid, "message": future_date})
     client.post("/chat", json={"session_id": sid, "message": "3:00 PM"})
@@ -739,7 +739,8 @@ def test_frontend_inline_time_card_contract():
     assert "Tap a slot, or type a time below. Greyed slots are already booked." in app_js
     assert ", already booked" in app_js
     assert "chip.disabled = true" in app_js
-    assert "await sendMessage(String(slot.start || \"\"), displayStr)" in app_js
+    assert 'action: "select_slot"' in app_js
+    assert 'time_slot: String(slot.start || "")' in app_js
 
     assert ".inline-time-grid" in style_css
     assert "grid-template-columns: repeat(4, minmax(0, 1fr))" in style_css
@@ -1080,7 +1081,7 @@ def test_booking_typo_entry_and_name_step_no_slot_picker_and_summary_updates(tes
     assert r1.status_code == 200
     d1 = r1.json()
     sid = d1["session_id"]
-    assert "full name" in d1["reply"].lower()
+    assert "what name should i put the booking under" in d1["reply"].lower()
     assert d1["ui_hint"] is None
     assert d1["slot_picker"] is None
     assert d1["booking_state"]["step"] == "name"

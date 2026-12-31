@@ -14,6 +14,16 @@ import threading
 import time as _time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from app.copy_constants import (
+    ASK_DATE_PROMPT,
+    ASK_NAME_PROMPT,
+    ASK_SERVICE_PROMPT,
+    CHANGE_DATE_PROMPT,
+    NO_SLOTS_IN_WINDOW_PROMPT,
+    booking_confirmed_reply,
+    no_slots_left_prompt,
+    pick_time_prompt,
+)
 from app.tools import (
     BOOKING_WINDOW_DAYS,
     BUSINESS_END,
@@ -27,6 +37,7 @@ from app.tools import (
     format_slot_range,
     format_time_12h,
     get_now_pkt,
+    get_open_dates_in_window,
     mask_email,
     mask_phone,
     parse_and_validate_date,
@@ -37,6 +48,7 @@ from app.validation import (
     _TIME_AMPM_RE as _VAL_TIME_AMPM_RE,
     _TIME_BAJE_RE as _VAL_TIME_BAJE_RE,
     EmailValidationResult,
+    format_human_date,
     normalize_phone as strict_normalize_phone,
     parse_time,
     validate_email,
@@ -105,6 +117,25 @@ _MONTH_DAY_RE = re.compile(
     re.IGNORECASE,
 )
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_SLASH_DM_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{4}))?\b")
+_WEEKDAY_MAP: Dict[str, int] = {
+    "monday": 0, "mon": 0,
+    "tuesday": 1, "tue": 1, "tues": 1,
+    "wednesday": 2, "wed": 2,
+    "thursday": 3, "thu": 3, "thur": 3, "thurs": 3,
+    "friday": 4, "fri": 4,
+    "saturday": 5, "sat": 5,
+    "sunday": 6, "sun": 6,
+}
+_WEEKDAY_PATTERN = "|".join(sorted(_WEEKDAY_MAP.keys(), key=len, reverse=True))
+_WEEKDAY_RE = re.compile(
+    rf"\b(?:(next|this)\s+)?({_WEEKDAY_PATTERN})\b",
+    re.IGNORECASE,
+)
+_CHANGE_DATE_CMD_RE = re.compile(
+    r"^\s*(?:change\s+(?:the\s+)?date|other\s+date|different\s+day)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
 
 _TIME_AMPM_RE = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", re.IGNORECASE)
 _TIME_24H_RE = re.compile(r"\b(\d{1,2}):(\d{2})\b")
@@ -402,6 +433,7 @@ class BookingFlowResult:
     ui_hint: Optional[str] = None
     options: Optional[List[str]] = None
     slot_picker: Optional[Dict[str, Any]] = None
+    date_options: Optional[List[Dict[str, str]]] = None
 
 
 def extract_service(text: str) -> Optional[str]:
@@ -474,6 +506,8 @@ def extract_date(text: str) -> Tuple[Optional[str], Optional[str], bool]:
     else:
         m_dm = _DAY_MONTH_RE.search(raw)
         m_md = _MONTH_DAY_RE.search(raw)
+        m_slash = _SLASH_DM_RE.search(raw)
+        m_wd = _WEEKDAY_RE.search(raw)
         if m_dm:
             attempted = True
             day_num = int(m_dm.group(1))
@@ -484,6 +518,24 @@ def extract_date(text: str) -> Tuple[Optional[str], Optional[str], bool]:
             month_num = _MONTH_MAP[m_md.group(1).lower()]
             day_num = int(m_md.group(2))
             year_str = m_md.group(3)
+        elif m_slash:
+            attempted = True
+            day_num = int(m_slash.group(1))
+            month_num = int(m_slash.group(2))
+            year_str = m_slash.group(3)
+        elif m_wd:
+            attempted = True
+            prefix_wd = (m_wd.group(1) or "").lower()
+            target_wd = _WEEKDAY_MAP[m_wd.group(2).lower()]
+            delta = (target_wd - today_pkt.weekday()) % 7
+            if delta == 0 or (prefix_wd == "next" and delta == 0):
+                delta = 7
+            cand_date = today_pkt + timedelta(days=delta)
+            candidate_iso = cand_date.strftime("%Y-%m-%d")
+            validated = parse_and_validate_date(candidate_iso)
+            if isinstance(validated, str):
+                return None, validated, True
+            return candidate_iso, None, True
         else:
             return None, None, False
 
@@ -691,16 +743,18 @@ def build_booking_summary(state: BookingState, mask_contacts: bool = False) -> s
     )
 
 
-def prompt_for_field(field_name: str) -> str:
+def prompt_for_field(field_name: str, state: Optional[BookingState] = None) -> str:
     """Return a clear, voice-friendly prompt for the given booking field."""
+    if field_name == "time" and state and state.date:
+        return pick_time_prompt(format_human_date(state.date))
     prompts = {
-        "name": "Sure, I can help you book an appointment. What is your full name?",
+        "name": ASK_NAME_PROMPT,
         "service": (
-            "Which service would you like to book? We offer: "
+            f"{ASK_SERVICE_PROMPT} We offer: "
             + ", ".join(VALID_SERVICES)
             + "."
         ),
-        "date": "What date would you like for your appointment?",
+        "date": ASK_DATE_PROMPT,
         "time": (
             f"What time slot would you like? Our hours are {format_time_12h(BUSINESS_START)} "
             f"to {format_time_12h(BUSINESS_END)} PKT (whole-hour slots from {format_time_12h(BUSINESS_START)} to {format_time_12h(LAST_SLOT_START)})."
@@ -930,15 +984,20 @@ class BookingFlowManager:
 
         iso_date, date_err, date_attempted = extract_date(text)
         if date_err:
-            state.expected_field = "date"
+            if state.expected_field != "time":
+                state.expected_field = "date"
             return date_err, info, remainder
         if iso_date is not None:
             info["extracted_any"] = True
-            if state.date is None or is_change:
+            if state.date is None or is_change or state.expected_field == "time":
+                if state.date != iso_date:
+                    state.time = None
                 state.date = iso_date
             remainder = _ISO_DATE_RE.sub(" ", remainder)
             remainder = _DAY_MONTH_RE.sub(" ", remainder)
             remainder = _MONTH_DAY_RE.sub(" ", remainder)
+            remainder = _SLASH_DM_RE.sub(" ", remainder)
+            remainder = _WEEKDAY_RE.sub(" ", remainder)
             remainder = re.sub(r"\b(?:day\s+after\s+tomorrow|tomorrow|today|aaj|kal|parson?)\b", " ", remainder, flags=re.IGNORECASE)
 
         allow_bare = (state.expected_field == "time") and not date_attempted
@@ -1091,14 +1150,34 @@ class BookingFlowManager:
             state.pending_confirmation = False
             state.pending_summary = None
             state.user_confirmed = False
+            if next_field == "time" and state.date:
+                picker = build_slot_picker(state.date)
+                if picker is not None and not any(s.get("available") for s in picker.get("slots", [])):
+                    human_d = format_human_date(state.date)
+                    state.date = None
+                    state.expected_field = "date"
+                    opts = get_open_dates_in_window(limit=5, mark_next_available=True)
+                    if not opts:
+                        return BookingFlowResult(
+                            handled=True,
+                            reply=NO_SLOTS_IN_WINDOW_PROMPT,
+                            pending_confirmation=False,
+                        )
+                    return BookingFlowResult(
+                        handled=True,
+                        reply=f"{prefix}{no_slots_left_prompt(human_d)}".strip(),
+                        pending_confirmation=False,
+                        ui_hint="date_choice",
+                        date_options=opts,
+                    )
             if next_field == "name":
                 prompt_txt = (
                     "Got it. What is your full name?"
                     if any(getattr(state, f) for f in ("service", "date", "time", "phone", "email"))
-                    else prompt_for_field("name")
+                    else prompt_for_field("name", state)
                 )
             else:
-                prompt_txt = prompt_for_field(next_field)
+                prompt_txt = prompt_for_field(next_field, state)
             if time_added and state.time and "Got it," not in prefix:
                 prefix = f"{prefix}Got it, {format_slot_range(state.time)}. "
             ui_hint, options, slot_picker = self._ui_hint_for_state(state)
@@ -1351,6 +1430,8 @@ class BookingFlowManager:
         session_id: str,
         user_text: str,
         confirmation_reply_builder: Optional[Callable[[Dict[str, Any]], str]] = None,
+        selected_date: Optional[str] = None,
+        selected_time: Optional[str] = None,
     ) -> BookingFlowResult:
         """
         Process one user turn through the deterministic booking state machine.
@@ -1551,6 +1632,37 @@ class BookingFlowManager:
                     state.invalid_email_attempts = 0
                     return self.next_step(state)
                 # Otherwise fall through so a newly typed email is extracted and validated normally
+
+            # 3e. Stale slot-picker safety when client sends select_slot with date + time_slot
+            if selected_date and state.date and selected_date.strip() != state.date:
+                picker = build_slot_picker(state.date)
+                human_d = format_human_date(state.date)
+                return BookingFlowResult(
+                    handled=True,
+                    reply=f"That slot list was for an earlier date. {pick_time_prompt(human_d)}",
+                    pending_confirmation=False,
+                    ui_hint="time_choice" if picker else None,
+                    slot_picker=picker,
+                )
+
+            # 3f. "Change date" at the time step (keeps all other collected fields)
+            if not state.pending_confirmation and _CHANGE_DATE_CMD_RE.match(clean_text):
+                state.time = None
+                state.expected_field = "date"
+                opts = get_open_dates_in_window(limit=5, mark_next_available=True)
+                if not opts:
+                    return BookingFlowResult(
+                        handled=True,
+                        reply=NO_SLOTS_IN_WINDOW_PROMPT,
+                        pending_confirmation=False,
+                    )
+                return BookingFlowResult(
+                    handled=True,
+                    reply=CHANGE_DATE_PROMPT,
+                    pending_confirmation=False,
+                    ui_hint="date_choice",
+                    date_options=opts,
+                )
 
             # 4. Handle availability questions deterministically without overwriting stored date
             if _is_availability_question(clean_text):

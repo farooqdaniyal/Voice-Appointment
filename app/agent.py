@@ -1850,6 +1850,7 @@ class Agent:
         ui_hint: Optional[str] = None
         ui_options: Optional[List[str]] = None
         slot_picker: Optional[Dict[str, Any]] = None
+        date_options: Optional[List[Dict[str, str]]] = None
 
         allow_intent_typos = not (
             self.booking_flow.is_active(session_id) or self.modify_flow.is_active(session_id)
@@ -1877,6 +1878,7 @@ class Agent:
             ui_hint = flow_res.ui_hint
             ui_options = flow_res.options
             slot_picker = flow_res.slot_picker
+            date_options = flow_res.date_options
             turn_messages.append({"role": "assistant", "content": final_reply})
         elif top_intent == "menu":
             self.booking_flow.reset_state(session_id)
@@ -1911,6 +1913,8 @@ class Agent:
                 session_id,
                 normalized_user_text,
                 confirmation_reply_builder=lambda d: self._build_deterministic_tool_reply(d, None) or "",
+                selected_date=date if action == "select_slot" else None,
+                selected_time=time_slot if action == "select_slot" else None,
             )
             if flow_res.handled:
                 routed_handler = "booking_flow"
@@ -1922,6 +1926,7 @@ class Agent:
                 ui_hint = flow_res.ui_hint
                 ui_options = flow_res.options
                 slot_picker = flow_res.slot_picker
+                date_options = flow_res.date_options
                 turn_messages.append({"role": "assistant", "content": final_reply})
         elif top_intent in ("reschedule", "cancel", "modify", "ref_code") and not is_escape_phrase:
             if self.booking_flow.is_active(session_id):
@@ -1949,6 +1954,8 @@ class Agent:
                     session_id,
                     normalized_user_text,
                     reschedule_reply_builder=lambda d: self._build_deterministic_tool_reply(d, None) or "",
+                    selected_date=date if action == "select_slot" else None,
+                    selected_time=time_slot if action == "select_slot" else None,
                 )
                 if mod_res.handled:
                     routed_handler = "modify_flow"
@@ -1961,6 +1968,7 @@ class Agent:
                     verification_failed_in_turn = mod_res.verification_failed_active
                     ui_hint = mod_res.ui_hint
                     slot_picker = mod_res.slot_picker
+                    date_options = mod_res.date_options
                     turn_messages.append({"role": "assistant", "content": final_reply})
         elif (self.modify_flow.is_active(session_id) or any(
             _CANCEL_OR_RESCHEDULE_RE.search(str(m.get("content", "")))
@@ -1983,6 +1991,8 @@ class Agent:
                 session_id,
                 normalized_user_text,
                 reschedule_reply_builder=lambda d: self._build_deterministic_tool_reply(d, None) or "",
+                selected_date=date if action == "select_slot" else None,
+                selected_time=time_slot if action == "select_slot" else None,
             )
             if mod_res.handled:
                 routed_handler = "modify_flow"
@@ -1995,6 +2005,7 @@ class Agent:
                 verification_failed_in_turn = mod_res.verification_failed_active
                 ui_hint = mod_res.ui_hint
                 slot_picker = mod_res.slot_picker
+                date_options = mod_res.date_options
                 turn_messages.append({"role": "assistant", "content": final_reply})
         elif top_intent != "check_slots" and (
             self.booking_flow.is_active(session_id)
@@ -2008,6 +2019,8 @@ class Agent:
                 session_id,
                 normalized_user_text,
                 confirmation_reply_builder=lambda d: self._build_deterministic_tool_reply(d, None) or "",
+                selected_date=date if action == "select_slot" else None,
+                selected_time=time_slot if action == "select_slot" else None,
             )
             if flow_res.handled:
                 routed_handler = "booking_flow"
@@ -2019,6 +2032,7 @@ class Agent:
                 ui_hint = flow_res.ui_hint
                 ui_options = flow_res.options
                 slot_picker = flow_res.slot_picker
+                date_options = flow_res.date_options
                 turn_messages.append({"role": "assistant", "content": final_reply})
             elif flow_res.pass_to_llm_with_reask:
                 reask_after_llm = flow_res.pass_to_llm_with_reask
@@ -2447,6 +2461,8 @@ class Agent:
             slot_picker = None
         if ui_hint != "service_choice":
             ui_options = None
+        if ui_hint != "date_choice":
+            date_options = None
 
         booking_state_payload: Optional[Dict[str, Any]] = None
         if self.booking_flow.is_active(session_id):
@@ -2491,6 +2507,7 @@ class Agent:
             "ui_hint": ui_hint,
             "options": ui_options,
             "slot_picker": slot_picker,
+            "date_options": date_options,
             "booking_state": booking_state_payload,
         }
 

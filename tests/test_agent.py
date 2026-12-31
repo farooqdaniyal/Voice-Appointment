@@ -2134,7 +2134,7 @@ def test_deterministic_booking_full_flow_without_llm(temp_db):
     assert "service" in r2["reply"].lower()
 
     r3 = agent.handle_message(sid, "Agentic Workflows")
-    assert "date" in r3["reply"].lower()
+    assert "which day works for you" in r3["reply"].lower()
 
     r4 = agent.handle_message(sid, future_date)
     assert "time" in r4["reply"].lower()
@@ -2200,7 +2200,7 @@ def test_deterministic_booking_validation_errors_and_slot_taken_recovery(temp_db
     assert "unknown service" in r_bad_svc["reply"].lower()
 
     r_ok_svc = agent.handle_message(sid, "RAG")
-    assert "date" in r_ok_svc["reply"].lower()
+    assert "which day works for you" in r_ok_svc["reply"].lower()
 
     # Past date rejected
     r_past = agent.handle_message(sid, "2020-01-01")
@@ -2296,7 +2296,7 @@ def test_deterministic_booking_change_field_refusal_escape_and_interruption(temp
     agent4.handle_message(sid4, "Workflow Automation")
     r_int = agent4.handle_message(sid4, "What are your hours?")
     assert "11:00 AM to 9:00 PM PKT" in r_int["reply"]
-    assert "date" in r_int["reply"].lower()
+    assert "which day works for you" in r_int["reply"].lower()
     assert agent4.booking_flow.get_state_snapshot(sid4).name == "Omar"
     assert agent4.booking_flow.get_state_snapshot(sid4).service == "Workflow Automation"
 
@@ -2319,10 +2319,10 @@ def test_tool_use_failed_every_turn_replay_booking_no_outage_no_escalation(temp_
     sid = "sess-tuf-replay-all"
 
     turns = [
-        ("I want to book an appointment", "name"),
-        ("Tariq Mehmood", "service"),
-        ("RAG Systems", "date"),
-        (future_date, "time"),
+        ("I want to book an appointment", "what name should i put the booking under"),
+        ("Tariq Mehmood", "which service do you need"),
+        ("RAG Systems", "which day works for you"),
+        (future_date, "pick a time on"),
         ("8:00 PM", "phone"),
         ("03001234567", "email"),
         ("customer@example.com", "Please confirm (yes/no)."),
@@ -2374,7 +2374,7 @@ def test_tool_use_failed_partial_turns_and_slot_taken_between_summary_and_yes(te
     r_int = agent.handle_message(sid, "What are your hours?")
     assert r_int["escalated"] is False
     assert "i'm having trouble right now" not in r_int["reply"].lower()
-    assert "date" in r_int["reply"].lower()
+    assert "which day works for you" in r_int["reply"].lower()
 
     agent.handle_message(sid, future_date)
     agent.handle_message(sid, "8:00 PM")
@@ -3561,7 +3561,7 @@ def test_switch_from_modify_flow_substeps_to_booking_and_back_preserves_lockout(
     r_ask_ref = agent.handle_message(sid1, "I want to reschedule my appointment")
     assert "reference code" in r_ask_ref["reply"].lower()
     r_book1 = agent.handle_message(sid1, "I want to book an appointment")
-    assert "full name" in r_book1["reply"].lower()
+    assert "what name should i put the booking under" in r_book1["reply"].lower()
     assert "reference code" not in r_book1["reply"].lower()
     assert agent.modify_flow.is_active(sid1) is False
     assert r_book1["ui_hint"] is None
@@ -3571,7 +3571,7 @@ def test_switch_from_modify_flow_substeps_to_booking_and_back_preserves_lockout(
     sid2 = "sess-switch-verify"
     agent.handle_message(sid2, f"I want to cancel {ref}")
     r_book2 = agent.handle_message(sid2, "Book Appointment")
-    assert "full name" in r_book2["reply"].lower()
+    assert "what name should i put the booking under" in r_book2["reply"].lower()
     assert agent.modify_flow.is_active(sid2) is False
     assert get_appointment_by_ref(ref, db_path=temp_db)["status"] == "booked"
 
@@ -3585,7 +3585,7 @@ def test_switch_from_modify_flow_substeps_to_booking_and_back_preserves_lockout(
 
     # Switching at pending_confirmation must NOT confirm reschedule in DB
     r_sw = agent.handle_message(sid3, "I want to book an appointment")
-    assert "full name" in r_sw["reply"].lower()
+    assert "what name should i put the booking under" in r_sw["reply"].lower()
     apt_after = get_appointment_by_ref(ref, db_path=temp_db)
     assert apt_after["date"] == d1 and apt_after["time_slot"] == "13:00"
     assert agent.modify_flow.is_active(sid3) is False
@@ -3600,7 +3600,7 @@ def test_switch_from_modify_flow_substeps_to_booking_and_back_preserves_lockout(
     r_csum = agent.handle_message(sid4, "test@example.com")
     assert "reply yes to confirm" in r_csum["reply"].lower()
     r_cbook = agent.handle_message(sid4, "I want to book an appointment")
-    assert "full name" in r_cbook["reply"].lower()
+    assert "what name should i put the booking under" in r_cbook["reply"].lower()
     assert get_appointment_by_ref(ref, db_path=temp_db)["status"] == "booked"
 
     # 4. Lockout persists across flow switches
@@ -3636,7 +3636,7 @@ def test_booking_idempotent_reentry_and_normal_modify_answers_not_mistaken_for_i
     r_rep = agent.handle_message(sid, "I'd like to book an appointment for RAG Systems.")
     assert agent.booking_flow.get_state_snapshot(sid).name == "Hina Tariq"
     assert agent.booking_flow.get_state_snapshot(sid).service == "RAG Systems"
-    assert "date" in r_rep["reply"].lower()
+    assert "which day works for you" in r_rep["reply"].lower()
 
     # Switch booking -> reschedule clears booking state
     r_mod = agent.handle_message(sid, "I want to reschedule my appointment")
@@ -3649,7 +3649,7 @@ def test_booking_idempotent_reentry_and_normal_modify_answers_not_mistaken_for_i
     # Normal answers inside modify_flow (ref, email, date, time, yes) are NOT mistaken for new intent
     assert "phone" in agent.handle_message(sid, ref)["reply"].lower()
     assert "date" in agent.handle_message(sid, "test@example.com")["reply"].lower()
-    assert "time" in agent.handle_message(sid, d2)["reply"].lower()
+    assert "pick a time" in agent.handle_message(sid, d2)["reply"].lower()
     assert "reply yes to confirm" in agent.handle_message(sid, "14:00")["reply"].lower()
     r_done = agent.handle_message(sid, "yes")
     assert "rescheduled" in r_done["reply"].lower() or "2:00 pm" in r_done["reply"].lower()
@@ -4112,7 +4112,7 @@ def test_intent_typo_appoinemnt_not_saved_as_name_and_farooq_updates_name(temp_d
     snap3 = agent.booking_flow.get_state_snapshot(sid)
     assert snap3.name == "farooq"
     assert snap3.expected_field == "date"
-    assert "date" in r_name["reply"].lower()
+    assert "which day works for you" in r_name["reply"].lower()
 
 
 @pytest.mark.parametrize(
@@ -4264,3 +4264,262 @@ def test_verify_flow_typo_or_malformed_email_does_not_count_toward_lockout(temp_
     r_wrong = agent.handle_message(sid, "other@example.com")
     assert "do not match" in r_wrong["reply"].lower() or "couldn't verify" in r_wrong["reply"].lower()
     assert len(verification_lockout.session_failures.get(sid, [])) == 1
+
+
+def test_time_step_date_changes_bare_numbers_and_combined_date_time(temp_db, monkeypatch):
+    """At time step: explicit dates update date + fresh human-header picker; bare '1'/'2'/'11'/'4 pm' remain times; 'tomorrow 3 pm' sets both; bad date keeps old date."""
+    from zoneinfo import ZoneInfo
+
+    fixed_now = datetime(2026, 12, 31, 10, 0, tzinfo=ZoneInfo("Asia/Karachi"))
+    monkeypatch.setattr("app.tools.get_now_pkt", lambda: fixed_now)
+    monkeypatch.setattr("app.booking_flow.get_now_pkt", lambda: fixed_now)
+    monkeypatch.setattr("app.validation.today_pkt", lambda: fixed_now.date())
+
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-time-date-change"
+    agent.handle_message(sid, "Book Appointment")
+    agent.handle_message(sid, "Test User")
+    agent.handle_message(sid, "RAG Systems")
+    agent.handle_message(sid, "2027-01-05")
+
+    # Explicit date phrases at time step update state.date and return fresh human-format picker
+    for phrase, expected_iso, expected_header in [
+        ("1 jan", "2027-01-01", "Fri, 1 Jan 2027 · PKT"),
+        ("1 January", "2027-01-01", "Fri, 1 Jan 2027 · PKT"),
+        ("2 January", "2027-01-02", "Sat, 2 Jan 2027 · PKT"),
+        ("tomorrow", "2027-01-01", "Fri, 1 Jan 2027 · PKT"),
+        ("friday", "2027-01-01", "Fri, 1 Jan 2027 · PKT"),
+    ]:
+        r = agent.handle_message(sid, phrase)
+        assert r["ui_hint"] == "time_choice"
+        assert r["slot_picker"]["date"] == expected_iso
+        assert r["slot_picker"]["header_display"] == expected_header
+        assert r["booking_state"]["date"] == expected_iso
+        assert agent.booking_flow.get_state_snapshot(sid).expected_field == "time"
+
+    # Invalid/past/out-of-window date keeps previous valid date and time step
+    r_past = agent.handle_message(sid, "2026-12-20")
+    assert "already passed" in r_past["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).date == "2027-01-01"
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "time"
+
+    r_far = agent.handle_message(sid, "2027-05-01")
+    assert "40 days" in r_far["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).date == "2027-01-01"
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "time"
+
+    # "tomorrow 3 pm" sets both; bad time keeps new date and re-prompts time
+    r_bad_combo = agent.handle_message(sid, "2027-01-03 9:00 PM")
+    assert "business hours" in r_bad_combo["reply"].lower()
+    assert agent.booking_flow.get_state_snapshot(sid).date == "2027-01-03"
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "time"
+
+    r_good_combo = agent.handle_message(sid, "tomorrow 3 pm")
+    snap = agent.booking_flow.get_state_snapshot(sid)
+    assert snap.date == "2027-01-01"
+    assert snap.time == "15:00"
+    assert snap.expected_field == "phone"
+
+    # Bare "1", "2", "11" and "4 pm" are still parsed as times on the time step
+    for bare_tok, expected_hhmm in [("1", "13:00"), ("2", "14:00"), ("11", "11:00"), ("4 pm", "16:00")]:
+        sid_b = f"sess-bare-{bare_tok}"
+        agent.handle_message(sid_b, "Book Appointment")
+        agent.handle_message(sid_b, "Test User")
+        agent.handle_message(sid_b, "RAG Systems")
+        agent.handle_message(sid_b, "2027-01-05")
+        agent.handle_message(sid_b, bare_tok)
+        assert agent.booking_flow.get_state_snapshot(sid_b).time == expected_hhmm
+        assert agent.booking_flow.get_state_snapshot(sid_b).date == "2027-01-05"
+
+
+def test_frozen_clock_year_rollover_midnight_pkt_and_zero_slots_today(temp_db, monkeypatch):
+    """Frozen clock at 31 Dec 22:23 PKT (crossing UTC midnight): '1 jan' -> next year; 'today' -> No slots left + date_options from tomorrow."""
+    from zoneinfo import ZoneInfo
+
+    # 2026-12-31 22:23 PKT == 2026-12-31 17:23 UTC; also test 2027-01-01 00:30 PKT (2026-12-31 19:30 UTC)
+    pkt_night = datetime(2026, 12, 31, 22, 23, tzinfo=ZoneInfo("Asia/Karachi"))
+    monkeypatch.setattr("app.tools.get_now_pkt", lambda: pkt_night)
+    monkeypatch.setattr("app.booking_flow.get_now_pkt", lambda: pkt_night)
+    monkeypatch.setattr("app.validation.today_pkt", lambda: pkt_night.date())
+
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-dec31-rollover"
+    agent.handle_message(sid, "Book Appointment")
+    agent.handle_message(sid, "Test User")
+    agent.handle_message(sid, "RAG Systems")
+
+    # Today (22:23 PKT) has 0 available slots -> No slots left + date_options starting tomorrow
+    r_today = agent.handle_message(sid, "today")
+    assert "no slots left" in r_today["reply"].lower()
+    assert r_today["ui_hint"] == "date_choice"
+    assert r_today["date_options"][0]["date"] == "2027-01-01"
+    assert r_today["date_options"][0]["label"].startswith("Tomorrow")
+
+    # "1 jan" rolls over to 2027-01-01 and returns time_choice picker
+    r_jan1 = agent.handle_message(sid, "1 jan")
+    assert r_jan1["ui_hint"] == "time_choice"
+    assert r_jan1["slot_picker"]["date"] == "2027-01-01"
+    assert r_jan1["slot_picker"]["header_display"] == "Fri, 1 Jan 2027 · PKT"
+
+    # Midnight UTC vs PKT: 2026-12-31 20:00 UTC is 2027-01-01 01:00 PKT
+    pkt_after_midnight = datetime(2027, 1, 1, 1, 0, tzinfo=ZoneInfo("Asia/Karachi"))
+    monkeypatch.setattr("app.tools.get_now_pkt", lambda: pkt_after_midnight)
+    monkeypatch.setattr("app.booking_flow.get_now_pkt", lambda: pkt_after_midnight)
+    monkeypatch.setattr("app.validation.today_pkt", lambda: pkt_after_midnight.date())
+
+    sid_mid = "sess-pkt-midnight"
+    agent.handle_message(sid_mid, "Book Appointment")
+    agent.handle_message(sid_mid, "Test User")
+    agent.handle_message(sid_mid, "RAG Systems")
+    r_mid = agent.handle_message(sid_mid, "today")
+    assert r_mid["ui_hint"] == "time_choice"
+    assert r_mid["slot_picker"]["date"] == "2027-01-01"
+
+
+def test_fully_booked_date_options_single_range_query_and_none_in_window(temp_db, monkeypatch):
+    """Fully booked date returns date_options excluding it, using a single SQLite range query; none-in-window suggests human."""
+    from zoneinfo import ZoneInfo
+    from app.database import create_appointment
+    from app.tools import DAILY_SLOTS, BOOKING_WINDOW_DAYS, get_open_dates_in_window
+
+    fixed_now = datetime(2026, 12, 31, 10, 0, tzinfo=ZoneInfo("Asia/Karachi"))
+    monkeypatch.setattr("app.tools.get_now_pkt", lambda: fixed_now)
+    monkeypatch.setattr("app.booking_flow.get_now_pkt", lambda: fixed_now)
+    monkeypatch.setattr("app.validation.today_pkt", lambda: fixed_now.date())
+
+    d1 = "2027-01-01"
+    d2 = "2027-01-02"
+    # Fully book d2 (2027-01-02)
+    for slot in DAILY_SLOTS:
+        create_appointment(
+            customer_name="Filler",
+            customer_phone="+923000000000",
+            customer_email="test@example.com",
+            service_type="RAG Systems",
+            date=d2,
+            time_slot=slot,
+            db_path=temp_db,
+        )
+
+    # Assert get_open_dates_in_window uses ONE range query (not N+1 per day)
+    from app import database as db_mod
+    orig_get_db = db_mod.get_db
+    query_count = 0
+
+    class CountingConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, *args, **kwargs):
+            nonlocal query_count
+            query_count += 1
+            return self._inner.execute(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def counting_get_db(*args, **kwargs):
+        with orig_get_db(*args, **kwargs) as conn:
+            yield CountingConn(conn)
+
+    monkeypatch.setattr("app.tools.get_db", counting_get_db)
+    opts = get_open_dates_in_window(limit=5, db_path=temp_db, mark_next_available=True)
+    assert query_count == 1
+    assert d2 not in [o["date"] for o in opts]
+    assert d1 in [o["date"] for o in opts]
+
+    # Booking flow on fully booked d2 -> No slots left + date_options without d2
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-full-day"
+    agent.handle_message(sid, "Book Appointment")
+    agent.handle_message(sid, "Test User")
+    agent.handle_message(sid, "RAG Systems")
+    r_full = agent.handle_message(sid, d2)
+    assert "no slots left" in r_full["reply"].lower()
+    assert r_full["ui_hint"] == "date_choice"
+    assert d2 not in [o["date"] for o in r_full["date_options"]]
+
+    # None in window: book every day in window and verify plain human message, no empty options
+    for offset in range(0, BOOKING_WINDOW_DAYS + 1):
+        d_str = (fixed_now.date() + timedelta(days=offset)).strftime("%Y-%m-%d")
+        if d_str == d2:
+            continue
+        for slot in DAILY_SLOTS:
+            create_appointment(
+                customer_name="Filler",
+                customer_phone="+923000000000",
+                customer_email="test@example.com",
+                service_type="RAG Systems",
+                date=d_str,
+                time_slot=slot,
+                db_path=temp_db,
+            )
+
+    sid_none = "sess-none-in-win"
+    agent.handle_message(sid_none, "Book Appointment")
+    agent.handle_message(sid_none, "Test User")
+    agent.handle_message(sid_none, "RAG Systems")
+    r_none = agent.handle_message(sid_none, d1)
+    assert "human" in r_none["reply"].lower()
+    assert r_none["date_options"] is None
+    assert r_none["ui_hint"] is None
+
+
+def test_stale_picker_rejection_and_reschedule_date_change(temp_db, monkeypatch):
+    """Stale picker click with mismatching date is rejected with fresh picker; matching date works; reschedule new-time behaves the same."""
+    from zoneinfo import ZoneInfo
+    from app.tools import book_appointment
+
+    fixed_now = datetime(2026, 12, 31, 10, 0, tzinfo=ZoneInfo("Asia/Karachi"))
+    monkeypatch.setattr("app.tools.get_now_pkt", lambda: fixed_now)
+    monkeypatch.setattr("app.booking_flow.get_now_pkt", lambda: fixed_now)
+    monkeypatch.setattr("app.validation.today_pkt", lambda: fixed_now.date())
+
+    agent = Agent(client=FakeGroqClient([]))
+    sid = "sess-stale-picker"
+    agent.handle_message(sid, "Book Appointment")
+    agent.handle_message(sid, "Test User")
+    agent.handle_message(sid, "RAG Systems")
+    agent.handle_message(sid, "2027-01-02")
+
+    # Stale picker click carrying old date 2027-01-01 when state.date is 2027-01-02
+    r_stale = agent.handle_message(
+        sid, "14:00", action="select_slot", date="2027-01-01", time_slot="14:00"
+    )
+    assert "earlier date" in r_stale["reply"].lower()
+    assert r_stale["ui_hint"] == "time_choice"
+    assert r_stale["slot_picker"]["date"] == "2027-01-02"
+    assert agent.booking_flow.get_state_snapshot(sid).time is None
+
+    # Matching date works
+    r_match = agent.handle_message(
+        sid, "14:00", action="select_slot", date="2027-01-02", time_slot="14:00"
+    )
+    assert agent.booking_flow.get_state_snapshot(sid).time == "14:00"
+    assert agent.booking_flow.get_state_snapshot(sid).expected_field == "phone"
+
+    # Reschedule new-time step: date change + stale picker rejection
+    b = book_appointment("Test User", "03000000000", "test@example.com", "RAG Systems", "2027-01-05", "12:00", db_path=temp_db)
+    ref = b["data"]["reference_code"]
+    sid_r = "sess-resched-date-change"
+    agent.handle_message(sid_r, f"Reschedule {ref}")
+    agent.handle_message(sid_r, "test@example.com")
+    r_r1 = agent.handle_message(sid_r, "2027-01-06")
+    assert r_r1["ui_hint"] == "time_choice"
+    assert r_r1["slot_picker"]["date"] == "2027-01-06"
+
+    # Change date at reschedule new-time step
+    r_r2 = agent.handle_message(sid_r, "7 jan")
+    assert r_r2["ui_hint"] == "time_choice"
+    assert r_r2["slot_picker"]["date"] == "2027-01-07"
+    assert r_r2["slot_picker"]["header_display"] == "Thu, 7 Jan 2027 · PKT"
+
+    # Stale picker click on reschedule
+    r_r_stale = agent.handle_message(
+        sid_r, "15:00", action="select_slot", date="2027-01-06", time_slot="15:00"
+    )
+    assert "earlier date" in r_r_stale["reply"].lower()
+    assert r_r_stale["slot_picker"]["date"] == "2027-01-07"
